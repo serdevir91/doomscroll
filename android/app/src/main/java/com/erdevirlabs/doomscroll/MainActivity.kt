@@ -1,0 +1,354 @@
+package com.erdevirlabs.doomscroll
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.webkit.WebView
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.TimeZone
+
+/**
+ * Draws what the Rust core decides. Every touch and page report goes to
+ * [Native.send]; the answer holds commands for the pages and the screen state.
+ */
+class MainActivity : Activity(), Host {
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var script: String
+    private lateinit var root: FrameLayout
+    private lateinit var pages: Pages
+    private lateinit var feed: Feed
+    private lateinit var screen: FrameLayout
+    private lateinit var nav: LinearLayout
+    private lateinit var siteBar: LinearLayout
+    private lateinit var empty: LinearLayout
+    private lateinit var notice: Notice
+    private lateinit var updater: Updater
+    private lateinit var siteName: TextView
+    private lateinit var me: Initial
+
+    private var ui = JSONObject()
+    private var at = "feed"
+    private var mode = ""
+    private var top = 0
+    private var bottom = 0
+    private var resumed = false
+    private var drawnSites = ""
+    private var touching = false
+
+    override fun onCreate(saved: Bundle?) {
+        super.onCreate(saved)
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+        script = Native.open(filesDir.path)
+        updater = Updater(this) { notice.show(it) }
+        if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        else @Suppress("DEPRECATION") {
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+        if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        // Without this the display jumps between 30 and 60 Hz several times per second, which stutters.
+        if (Build.VERSION.SDK_INT >= 35) window.isFrameRatePowerSavingsBalanced = false
+        ui = reply(ev("tick"))
+        Palette.apply(this, ui.optString("theme"))
+        build()
+        send(ev("start"))
+        if (!ui.optBoolean("ready")) go("welcome")
+        updater.check(false)
+    }
+
+    private fun build() {
+        pages = Pages(this, script, { send(it) }) {
+            // The page process died; start it again.
+            handler.post { pages.destroy(); mode = ""; build(); send(ev("start")); go(at) }
+        }
+        feed = Feed(this, pages, { send(it) }, ::more)
+        screen = FrameLayout(this).apply { visibility = View.GONE; isClickable = true }
+        nav = LinearLayout(this)
+        siteName = label("", 15.5f, Color.WHITE, true)
+        me = Initial(this)
+        siteBar = row(siteName.fill(), pill("Back to feed", true) { send(ev("close_site")) }, gap = 12).apply {
+            setBackgroundColor(Color.BLACK); setPadding(dp(16), 0, dp(8), 0); visibility = View.GONE
+        }
+        empty = column(
+            label("Nothing to play yet", 20f, Color.WHITE, true),
+            label("Check your connection, or connect a site so it can show your feed.", 15f, 0xFFB0B0BA.toInt()),
+            pill("Connect a site", true) { go("profile") }, pill("Try again", false) { send(ev("signed_out")) }, gap = 14,
+        ).apply { pad(32, 0); visibility = View.GONE }
+        notice = Notice(this)
+        // The window itself is black; another black layer would only cost drawing time.
+        root = FrameLayout(this).apply {
+            addView(pages, frame(MATCH, MATCH))
+            addView(feed, frame(MATCH, MATCH))
+            addView(empty, frame(MATCH, WRAP, Gravity.CENTER))
+            addView(screen, frame(MATCH, MATCH))
+            addView(nav, frame(MATCH, WRAP, Gravity.BOTTOM))
+            addView(siteBar, frame(MATCH, dp(BAR), Gravity.BOTTOM))
+            addView(notice, frame(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            setOnApplyWindowInsetsListener { _, i -> insets(i); i }
+        }
+        setContentView(root)
+        drawNav()
+        root.requestApplyInsets()
+    }
+
+    private fun insets(i: WindowInsets) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            top = bars.top
+            bottom = maxOf(bars.bottom, i.getInsets(WindowInsets.Type.ime()).bottom)
+        } else @Suppress("DEPRECATION") { top = i.systemWindowInsetTop; bottom = i.systemWindowInsetBottom }
+        layout()
+    }
+
+    /** The pages keep their size in the feed; only a site's own view makes room for its bar. */
+    private fun layout() {
+        val site = mode == "site"
+        fun View.margins(t: Int, b: Int) {
+            val p = layoutParams as FrameLayout.LayoutParams
+            if (p.topMargin != t || p.bottomMargin != b) { p.topMargin = t; p.bottomMargin = b; layoutParams = p }
+        }
+        pages.margins(if (site) top else 0, if (site) bottom + dp(BAR) else bottom)
+        feed.margins(0, bottom + dp(BAR))
+        feed.insets(top)
+        screen.setPadding(0, top, 0, if (nav.visibility == View.VISIBLE) bottom + dp(BAR) else bottom)
+        nav.setPadding(0, 0, 0, bottom)
+        siteBar.margins(0, bottom)
+        notice.margins(top + dp(10), 0)
+    }
+
+    // -------------------------------------------------------------------- core
+
+    private fun reply(e: JSONObject) = JSONObject(Native.send(e.toString())).let { it.optJSONObject("ui") ?: ui }
+
+    override fun send(e: JSONObject): JSONObject {
+        val out = JSONObject(Native.send(e.toString()))
+        out.optJSONArray("cmds")?.let { for (i in 0 until it.length()) run(it.getJSONObject(i)) }
+        out.optJSONObject("ui")?.let { ui = it; render() }
+        return out
+    }
+
+    override fun view(what: String): Any = JSONObject(Native.send(ev("view").put("what", what).toString())).let {
+        it.optJSONObject("view") ?: it.optJSONArray("view") ?: JSONArray()
+    }
+
+    private fun run(c: JSONObject) {
+        val site = c.optString("site")
+        when (c.getString("c")) {
+            "load" -> pages.load(site, c.getString("url"))
+            "eval" -> pages.eval(site, c.getString("js"))
+            "show" -> pages.show(site, c.getBoolean("on"))
+            "peek" -> pages.peek(if (c.isNull("site")) null else site)
+            "front" -> {
+                if (c.getString("via") != "cut") feed.leave()
+                // Later, because the core is still busy with this event.
+                pages.front(site, c.getString("via")) { handler.post { send(ev("settled")) } }
+            }
+            "reveal" -> pages.reveal()
+            "keep" -> Images.keep(this, c.getString("url"))
+            "notice" -> notice.show(c.getString("text"))
+            "share" -> startActivity(Intent.createChooser(
+                Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, c.getString("text")), null))
+        }
+    }
+
+    private fun render() {
+        val m = ui.optString("mode")
+        feed.canGoBack = ui.optBoolean("back")
+        feed.render(ui)
+        val sites = ui.optJSONObject("sites").toString()
+        if (sites != drawnSites && at in listOf("profile", "connect") && !touching) redraw()
+        if (m == mode) return
+        val was = mode
+        mode = m
+        val site = m == "site"
+        siteName.text = ui.optString("label")
+        siteBar.visibility = if (site) View.VISIBLE else View.GONE
+        feed.visibility = if (site) View.GONE else View.VISIBLE
+        empty.visibility = if (m == "empty") View.VISIBLE else View.GONE
+        if (site) hideKeyboard()
+        // After a visit to a site the user returns to the screen they came from.
+        cover()
+        if (was == "site" && at != "feed") go(at)
+        drawNav()
+        layout()
+    }
+
+    // ----------------------------------------------------------------- screens
+
+    /** Shows new site states without moving the page under the user's finger. */
+    private fun redraw() {
+        val y = screen.getChildAt(0)?.scrollY ?: 0
+        go(at)
+        screen.getChildAt(0)?.let { v -> v.post { v.scrollY = y } }
+    }
+
+    override fun go(screen: String) {
+        val to = if (screen == "feed" && !ui.optBoolean("ready")) "connect" else screen
+        val before = at
+        at = to
+        hideKeyboard()
+        Palette.apply(this, ui.optString("theme"))
+        drawnSites = ui.optJSONObject("sites").toString()
+        this.screen.removeAllViews()
+        if (to != "feed") {
+            this.screen.setBackgroundColor(Palette.bg)
+            this.screen.addView(when {
+                to == "welcome" -> editScreen(this, this, true)
+                to == "connect" -> connectScreen(this, this)
+                to == "edit" -> editScreen(this, this, false)
+                to.startsWith("library:") -> libraryScreen(this, this, to.substringAfter(':'))
+                else -> profileScreen(this, this)
+            }, frame(MATCH, MATCH))
+        }
+        cover()
+        if ((before == "feed") != (to == "feed")) playing()
+        drawNav()
+        layout()
+    }
+
+    private fun cover() {
+        val on = at != "feed" && mode != "site"
+        screen.visibility = if (on) View.VISIBLE else View.GONE
+        // Screen readers must not find the feed behind a screen, nor the sites' hidden buttons.
+        fun access(v: View, yes: Boolean) {
+            v.importantForAccessibility =
+                if (yes) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        access(pages, mode == "site")
+        access(feed, !on)
+    }
+
+    /** The video plays only while the feed is on screen. */
+    private fun playing() {
+        val on = resumed && (at == "feed" || mode == "site")
+        send(ev("foreground").put("on", on).put("offset", TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000))
+    }
+
+    private fun drawNav() {
+        nav.removeAllViews()
+        nav.visibility = if (mode == "site" || at in listOf("welcome", "connect", "edit")) View.GONE else View.VISIBLE
+        val black = at == "feed"
+        nav.setBackgroundColor(if (black) Color.BLACK else Palette.bg)
+        val on = if (black) Color.WHITE else Palette.text
+        val off = if (black) 0xFF9A9AA5.toInt() else Palette.soft
+        fun tab(name: String, to: String, icon: View, here: Boolean) {
+            val v = column(icon, label(name, 11f, if (here) on else off, here).apply { gravity = Gravity.CENTER }, gap = 3).apply {
+                gravity = Gravity.CENTER
+                isSelected = here
+                button(name, radius = 12) { if (here && to == "feed") Unit else go(to) }
+            }
+            nav.addView(v, LinearLayout.LayoutParams(0, dp(BAR), 1f))
+        }
+        val library = at.startsWith("library")
+        tab("Feed", "feed", icon(if (black) R.drawable.ic_feed_on else R.drawable.ic_feed, 24, if (black) on else off), black)
+        tab("Library", "library:liked", icon(if (library) R.drawable.ic_library_on else R.drawable.ic_library, 24, if (library) on else off), library)
+        me.set(ui.optString("name"), ui.optInt("color"))
+        (me.parent as? LinearLayout)?.removeView(me)
+        tab("Profile", "profile", me.size(24, 24), at == "profile")
+        lightBars(!black && !Palette.dark && mode != "site")
+    }
+
+    private fun lightBars(on: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (on) mask else 0, mask)
+        } else @Suppress("DEPRECATION") {
+            val mask = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            val v = window.decorView
+            v.systemUiVisibility = if (on) v.systemUiVisibility or mask else v.systemUiVisibility and mask.inv()
+        }
+    }
+
+    private fun more() {
+        if (mode != "feed") return
+        val site = ui.optString("site")
+        val label = ui.optString("label")
+        menu(this, listOfNotNull(
+            Choice(R.drawable.ic_less, "Show less like this") { send(ev("dislike")) },
+            Choice(R.drawable.ic_open, "Open on $label") { send(ev("open_site").put("site", site)) },
+            Choice(R.drawable.ic_settings, "Change your mix") { go("profile") },
+        ))
+    }
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        touching = e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL
+        return super.dispatchTouchEvent(e)
+    }
+
+    private fun hideKeyboard() {
+        currentFocus?.let {
+            (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(it.windowToken, 0)
+        }
+    }
+
+    override fun checkUpdate() = updater.check(true)
+    override fun openLink(url: String) { runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
+    override fun signOut() = pages.signOut { send(ev("signed_out")); pages.accounts(); go("profile"); notice.show("Signed out of all sites.") }
+
+    // --------------------------------------------------------------- lifecycle
+
+    private val loop = object : Runnable {
+        override fun run() {
+            pages.poll(SystemClock.uptimeMillis())
+            send(ev("tick"))
+            handler.postDelayed(this, 250)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        playing()
+        handler.post(loop)
+        updater.onResume()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Otherwise a sign-in can be lost when the app is closed soon after it.
+        android.webkit.CookieManager.getInstance().flush()
+        resumed = false
+        handler.removeCallbacks(loop)
+        playing()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        pages.destroy()
+    }
+
+    override fun onNewIntent(i: Intent) {
+        super.onNewIntent(i)
+        updater.onIntent(i)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            mode == "site" -> pages.page()?.let { if (it.canGoBack() && !ui.optString("key").isNotEmpty()) it.goBack() else send(ev("close_site")) }
+            at == "connect" && !ui.optBoolean("ready") -> go("welcome")
+            at == "edit" -> go("profile")
+            at != "feed" && at != "welcome" -> go("feed")
+            else -> moveTaskToBack(true)
+        }
+    }
+
+    private companion object { const val BAR = 48 }
+}

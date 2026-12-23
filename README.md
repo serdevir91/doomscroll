@@ -2,21 +2,23 @@
 
 # Doomscroll
 
-One vertical feed that mixes TikTok, Instagram Reels and YouTube Shorts, and learns how much of each you like.
+One vertical feed that mixes TikTok, Instagram Reels and YouTube Shorts, with one look for every video, your own profile, and a mix that learns your taste.
 
-**[Download the latest APK](https://github.com/serdevir91/doomscroll/releases/latest)** · Android 7.0 or newer · MIT
+**[Download the latest APK](https://github.com/serdevir91/doomscroll/releases/latest)** · Android 8.0 or newer · MIT
 
-> Early prototype. It was tested on an Android emulator without signing in. Real sign-in, real phones and iOS are not tested yet.
+> Early version. It was tested on an Android emulator without signing in. Real sign-in and real phones are not tested yet.
+
+![The feed, the profile and the mix settings](docs/images/screens.png)
 
 ## What it does
 
-- **One swipe, three sites.** Each swipe brings the next video from TikTok, Reels or Shorts.
-- **Learns your mix.** Watch time, quick skips and double-taps change how often each site appears.
+- **One swipe, three sites.** Each swipe brings the next video from TikTok, Reels or Shorts. It has loaded in the background, so it starts at once.
+- **One look.** The same buttons, captions and progress line on every video. The sites' own controls are hidden.
+- **Your profile.** Name, picture, watch statistics, and a library with your liked, saved and watched videos from all three sites.
+- **Learns your taste.** Watch time, skips, likes and "Show less like this" change which sites, hashtags and creators come next.
 - **You stay in control.** Push a site up, turn it off, or reset what the app has learned.
-- **Your own feeds.** Sign in on the sites' own pages, and each site keeps recommending videos for your account.
-- **Stays in the feed.** "Open in our app" pop-ups are closed and jumps to app stores are blocked.
-
-<img src="docs/images/mix-settings.png" width="360" alt="Mix settings with a slider, a sign-in button and an open-feed button for each site">
+- **Your own feeds.** Connect your accounts on the sites' own sign-in pages. A like in Doomscroll then also likes the video on its site.
+- **Updates itself.** The app looks for a new release here on GitHub and installs it when you agree.
 
 ## Install
 
@@ -29,55 +31,72 @@ Pick the file for your phone from the [releases page](https://github.com/serdevi
 | `x86_64.apk` | Emulators and some Chromebooks |
 
 1. Open the APK on the phone and allow installs from your browser or file manager.
-2. Open Doomscroll, tap **TikTok** at the top and answer its cookie question.
-3. Tap the settings icon at the top right and use **Sign in** for each site.
+2. Open Doomscroll, choose a name and tap **Connect** for each site you use.
 
-`SHA256SUMS.txt` in each release holds the checksums.
+`SHA256SUMS.txt` in each release holds the checksums. Version 0.2.0 installs over 0.1.0.
 
 ## How it works
 
-The app keeps the three official mobile sites open in three WebViews. Your swipe goes to the site on screen, which moves to its own next video. At the same moment the mixer picks a site and slides it in, so every site always has a fresh video ready.
+The app keeps the three official mobile sites open in three WebViews. A small script hides their controls, reads what is on screen (creator, caption, counts) and presses the site's own buttons when you press ours. Only the page in front is drawn. The others move to their next video, load it and wait.
 
-Which site comes next is decided on the phone:
+Everything the app decides happens in a Rust core on the phone:
 
-- Each video gets a score from 0 to 1. A skip within 2 seconds is 0 and a double-tap is 1. Otherwise it is the part you watched, where 30 seconds counts as a full watch.
-- A site's share follows its running score, multiplied by your slider.
-- Every enabled site keeps at least 12 % of the feed.
-- One site shows at most 3 videos in a row while another is available.
+- Each video gets a score from 0 to 1. A skip within 2 seconds is 0 and a like is 1. Otherwise it is the part you watched, where 30 seconds counts as a full watch.
+- The score teaches the app about the site, the hashtags and the creator.
+- The next video is drawn from the ones that wait, weighted by your slider, the site's score and how much you like their hashtags and creators.
+- Every enabled site keeps at least 12 % of the draw, and one site plays at most 2 videos in a row while another one waits.
 
-Which video a site shows is still up to that site.
+Which videos a site offers is still up to that site.
+
+### Compared with 0.1.0
+
+Version 0.1.0 was a Flutter app. arm64 release builds on the same emulator:
+
+| | 0.1.0 | 0.2.0 |
+|---|---|---|
+| APK size | 16.9 MB | 0.7 MB |
+| CPU while swiping | 54–95 % | 35–50 % |
+| Late frames while swiping | 50–64 % | 6–17 % |
+| App memory | 163–171 MB | 127–131 MB |
+
+12 swipes in 30 seconds, several runs, signed out. CPU is in percent of one core, for the app, its page process and the video decoder. The numbers move with the videos that the sites send.
 
 ## Privacy
 
-- Doomscroll has no server, no analytics and no ads of its own.
-- Passwords are typed on the sites' own pages. The app's script does not run on separate sign-in providers such as `accounts.google.com`, and it never reads form fields or cookies.
-- Scores and slider positions stay on the phone. **Sign out everywhere** clears the cookies.
-- The sites themselves still track you and show ads as they do in any browser.
+- Doomscroll has no server, no analytics and no ads of its own. The profile exists only on your phone and is not synced to another one.
+- Passwords are typed on the sites' own pages. The app's script does not run on separate sign-in providers such as `accounts.google.com`, and it never reads form fields.
+- To show whether an account is connected, the app checks that the site's session cookie exists. It does not keep the cookie or send it anywhere.
+- The app itself contacts only GitHub, to look for updates, and the sites' picture servers. The sites still track you as they do in any browser.
+- Ads stay in the feed, are marked, and keep an **Open ad** button.
 
 ## Known limits
 
 - Google may refuse sign-in inside a WebView. Shorts then works signed out.
-- Signed out, TikTok stops after a few videos. It leaves the mix until you sign in.
+- Signed out, TikTok and Instagram end their feeds after a few videos. They leave the mix until you connect them.
+- Comments open in the site's own view.
 - A redesign of one of the sites can break it here until the app is updated.
+- Android only.
 
 ## Build
 
-Needs Flutter 3.47 or newer.
+Needs Rust with the Android targets, the Android SDK with an NDK, JDK 17 and zsh.
 
 ```sh
-flutter pub get
-flutter analyze && flutter test
-flutter build apk --release --split-per-abi
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo test
+scripts/build_android.sh release      # one APK per ABI in dist/
 ```
 
 Without `android/key.properties` the build is signed with the debug key.
 
 | Path | Content |
 |---|---|
-| `lib/mixer.dart` | Scores and the choice of the next site |
-| `lib/bridge.dart` | Script that reads playback state in the three sites |
-| `lib/main.dart` | WebViews, swipes and transitions |
-| `lib/settings_sheet.dart` | Mix settings and sign-in |
+| `core/src/app.rs` | The state machine: events in, commands and screen content out |
+| `core/src/mixer.rs` | Taste and the choice of the next video |
+| `core/src/profile.rs` | Profile, library and statistics |
+| `core/src/page.js` | Script for the pages of the three sites |
+| `android/rust` | JNI bridge to the core |
+| `android/app` | Kotlin shell: WebViews, gestures and drawing. Android offers WebView only to Java and Kotlin |
 
 [AGENTS.md](AGENTS.md) collects the lessons learned about each site.
 
@@ -85,4 +104,4 @@ Without `android/key.properties` the build is signed with the debug key.
 
 Doomscroll is an independent project. It is not affiliated with, endorsed by or sponsored by TikTok, Instagram, Meta, YouTube or Google. Their names and trademarks belong to their owners. The app hosts and downloads no videos. Your use of each site is subject to that site's terms, and it is up to you to check that using it this way is allowed.
 
-Released under the [MIT License](LICENSE).
+Icons: [Material Symbols](https://fonts.google.com/icons), Apache License 2.0. Released under the [MIT License](LICENSE).

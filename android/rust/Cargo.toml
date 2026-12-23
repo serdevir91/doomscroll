@@ -1,0 +1,12 @@
+[package]
+name = "doomscroll-android"
+version = "0.2.0"
+edition = "2024"
+
+[lib]
+name = "doomscroll"
+crate-type = ["cdylib"]
+
+[dependencies]
+doomscroll-core = { path = "../../core" }
+jni = { version = "0.21", default-features = false }

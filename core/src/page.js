@@ -1,0 +1,402 @@
+// Added to the pages of the three video sites only, never to sign-in providers.
+// It hides the site's own controls, reports what plays, and presses the site's
+// buttons when the user presses ours. It does not read cookies or passwords.
+(function () {
+  if (window.__ds) return;
+  var host = location.hostname;
+  var TT = /(^|\.)tiktok\.com$/.test(host);
+  var IG = /(^|\.)instagram\.com$/.test(host);
+  var YT = /(^|\.)youtube\.com$/.test(host);
+  if (!TT && !IG && !YT) return;
+
+  var active = false, muted = false, clean = true;
+  var key = '', watched = 0, lastTime = 0, unmutedKey = '';
+  var posters = {};
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function all(sel, root) { return [].slice.call((root || document).querySelectorAll(sel)); }
+  function text(el) { return el ? el.textContent.replace(/\s+/g, ' ').trim() : ''; }
+
+  // ---------------------------------------------------------------- playback
+
+  // Our own controls hold the focus, but Instagram plays only in a focused and
+  // visible page.
+  document.hasFocus = function () { return active; };
+  Object.defineProperty(document, 'hidden', { get: function () { return false; } });
+  Object.defineProperty(document, 'visibilityState', { get: function () { return 'visible'; } });
+  addEventListener('visibilitychange', function (e) { e.stopImmediatePropagation(); }, true);
+
+  // While a page is in the background its play requests wait here. The site
+  // never sees a pause, so it does not think that the user stopped the video.
+  var media = HTMLMediaElement.prototype;
+  var nativePlay = media.play, nativePause = media.pause;
+  var held = new Map(), hiddenPause = new WeakSet();
+
+  function hold(v) {
+    if (!held.has(v)) {
+      var entry = {};
+      entry.promise = new Promise(function (ok, fail) { entry.ok = ok; entry.fail = fail; });
+      entry.promise.catch(function () {});
+      held.set(v, entry);
+    }
+    return held.get(v).promise;
+  }
+
+  function freeze(v) {
+    if (v.paused) return;
+    hold(v);
+    hiddenPause.add(v);
+    nativePause.call(v);
+  }
+
+  media.play = function () { return active ? nativePlay.call(this) : hold(this); };
+  media.pause = function () {
+    var entry = held.get(this);
+    if (entry) {
+      held.delete(this);
+      entry.fail(new DOMException('Interrupted by pause()', 'AbortError'));
+    }
+    return nativePause.call(this);
+  };
+  addEventListener('pause', function (e) {
+    if (hiddenPause.has(e.target)) { hiddenPause.delete(e.target); e.stopImmediatePropagation(); }
+  }, true);
+
+  // -------------------------------------------------------------------- feed
+
+  function onFeed() {
+    var p = location.pathname;
+    if (TT) return /^\/(foryou|[a-z-]+\/foryou|@[^/]+\/video\/.*)?$/.test(p);
+    if (IG) return /^\/reels?\//.test(p);
+    return /^\/shorts/.test(p);
+  }
+
+  function current() {
+    var best = null, area = 0, w = innerWidth, h = innerHeight;
+    all('video').forEach(function (v) {
+      var r = v.getBoundingClientRect();
+      var a = Math.max(0, Math.min(r.right, w) - Math.max(r.left, 0)) *
+              Math.max(0, Math.min(r.bottom, h) - Math.max(r.top, 0));
+      if (a > area) { area = a; best = v; }
+    });
+    if (area > w * h * 0.2) return best;
+    // Shorts keeps its player off screen until the first play.
+    return onFeed() ? $('video') : null;
+  }
+
+  /** The part of the page that belongs to one video. */
+  function card(v) {
+    if (TT) return $('[data-e2e=video-slide-active]') || (v && v.closest('[data-e2e^=video-slide]'));
+    if (YT) return $('#shorts-video') || document;
+    for (var c = v; c && c.parentElement; c = c.parentElement) {
+      if (c.parentElement.querySelectorAll('video').length > 1) return c;
+    }
+    return document;
+  }
+
+  function buttons(v) {
+    var c = card(v);
+    if (!c) return {};
+    if (TT) return { like: $('[data-e2e=like-icon]', c), comment: $('[data-e2e=comment-icon]', c) };
+    if (YT) {
+      var b = all('reel-action-bar-view-model button', c);
+      return { like: $('like-button-view-model button', c), comment: b[1] };
+    }
+    // Instagram: the labels are translated, so the order of the column counts.
+    var column = all('[role=button]', c).filter(function (e) {
+      var s = $('svg[aria-label]', e), r = e.getBoundingClientRect();
+      return s && !$('[role=button]', e) && r.width > 0 && r.left > innerWidth * 0.7;
+    });
+    return { like: column[0], comment: column[1] };
+  }
+
+  function isRed(color) {
+    var m = /rgba?\((\d+), (\d+), (\d+)/.exec(color || '');
+    return !!m && +m[1] > 200 && +m[2] < 90 && +m[3] < 130;
+  }
+
+  function isLiked(b) {
+    if (!b) return false;
+    if (YT) return b.getAttribute('aria-pressed') === 'true';
+    if (TT && b.hasAttribute('data-liked')) return b.getAttribute('data-liked') !== '0';
+    return all('svg, svg path', b).some(function (e) {
+      var s = getComputedStyle(e);
+      return isRed(s.fill) || isRed(s.color);
+    });
+  }
+
+  function videoId() {
+    if (YT) return (/^\/shorts\/([\w-]+)/.exec(location.pathname) || [])[1] || '';
+    if (IG) return (/^\/reels?\/([\w-]+)/.exec(location.pathname) || [])[1] || '';
+    // TikTok writes the number of a feed video nowhere in the page, only in the
+    // properties of its own component.
+    var c = $('[data-e2e=video-slide-active]');
+    var name = c && Object.keys(c).filter(function (k) { return k.indexOf('__reactFiber') === 0; })[0];
+    for (var f = name && c[name], i = 0; f && i < 8; f = f.return, i++) {
+      var id = f.memoizedProps && f.memoizedProps.id;
+      if (/^\d{15,}$/.test(id)) return String(id);
+    }
+    return (/\d{15,}/.exec(location.pathname) || [])[0] || '';
+  }
+
+  // Instagram updates the address late, so its key is the media file.
+  function keyOf(v) {
+    if (IG) return v ? (v.currentSrc || v.src).split('?')[0] : '';
+    return videoId() || (v ? v.currentSrc : '');
+  }
+
+  var LABELS = /^(ad|sponsored|sponsorlu|promoted|reklam|paid partnership|ücretli ortaklık|promotional content|contains paid promotion|ai content|creator labeled as ai-generated)$/i;
+
+  function describe(v) {
+    var c = card(v), b = buttons(v), id = videoId();
+    var o = { author: '', name: '', avatar: '', caption: '', poster: '', url: '', label: '',
+              likes: '', comments: '', liked: isLiked(b.like) };
+    if (!c) return o;
+    var img, link;
+    if (TT) {
+      link = $('a[href^="/@"]', c);
+      o.author = link ? link.getAttribute('href').slice(2).split(/[/?]/)[0] : '';
+      o.name = text($('[data-e2e=video-username]', c));
+      var face = $('[data-e2e=video-author-avatar]', c);
+      o.avatar = face ? (/url\("?([^")]+)/.exec(getComputedStyle(face).backgroundImage) || [])[1] || '' : '';
+      var still = $('img[alt][class*=Poster]', c);
+      o.poster = still ? still.src : '';
+      o.caption = text($('[class*=OverflowContainer]', c)) || (still ? still.alt : '');
+      o.likes = text($('[data-e2e=like-count]', c));
+      o.comments = text($('[data-e2e=comment-count]', c));
+      if (o.author && id) o.url = 'https://www.tiktok.com/@' + o.author + '/video/' + id;
+    } else if (IG) {
+      link = $('a[href$="/reels/"]', c);
+      o.author = link ? link.getAttribute('href').split('/')[1] : '';
+      img = $('a[href$="/reels/"] img', c) || $('a img', c);
+      var cap = all('[role=presentation] [role=button] span', c).filter(function (e) { return text(e); })[0];
+      o.caption = text(cap);
+      o.likes = text(b.like);
+      o.comments = text(b.comment);
+      // Icons carry their label as text ("Like71.4K").
+      [['likes', b.like], ['comments', b.comment]].forEach(function (p) {
+        var t = p[1] && $('svg title', p[1]);
+        if (t && o[p[0]].indexOf(text(t)) === 0) o[p[0]] = o[p[0]].slice(text(t).length).trim();
+      });
+      var photo = all('img', c).filter(function (e) { return e.getBoundingClientRect().width > innerWidth * 0.6; })[0];
+      // Instagram removes the still picture when the video starts.
+      if (photo) posters[keyOf(v)] = photo.src;
+      o.poster = posters[keyOf(v)] || '';
+      if (active && id) o.url = 'https://www.instagram.com/reel/' + id + '/';
+    } else {
+      link = $('.ytReelChannelBarViewModelHost a[href^="/@"]', c) || $('a[href^="/@"]', c);
+      o.author = link ? decodeURIComponent(link.getAttribute('href').slice(2).split('/')[0]) : '';
+      img = $('.ytReelChannelBarViewModelHost img', c);
+      o.caption = text($('.ytShortsVideoTitleViewModelHost', c));
+      // A video by several creators has their names, but no link.
+      o.name = o.author ? '' : text($('.ytReelChannelBarViewModelChannelName', c));
+      var bar = all('reel-action-bar-view-model > *', c);
+      o.likes = text(bar[0] && $('[role=text]', bar[0]));
+      o.comments = text(bar[1] && $('[role=text]', bar[1]));
+      if (id) {
+        o.url = 'https://www.youtube.com/shorts/' + id;
+        o.poster = 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg';
+      }
+    }
+    if (img) o.avatar = img.src;
+    var labels = all('span, div, a', c).filter(function (e) {
+      return !e.firstElementChild && LABELS.test(e.textContent.trim());
+    });
+    o.label = labels.length ? text(labels[0]) : '';
+    o.ad = /^(ad|sponsored|sponsorlu|promoted|reklam)$/i.test(o.label);
+    return o;
+  }
+
+  // ----------------------------------------------------------------- dialogs
+
+  // Presses the close button of "open in our app" pop-ups. Sign-in, cookie and
+  // age dialogs stay for the user.
+  function closePromo() {
+    var button = $('button[data-e2e$="-cta-cancel-btn"]');
+    if (!button) {
+      var d = all('[role=dialog]').filter(function (x) {
+        return $('a[href^="intent:"], a[href^="instagram:"]', x) && !$('input', x);
+      })[0];
+      // The close icon sits beside the dialog. Stop before the feed itself, so
+      // that no like or follow button is ever pressed.
+      for (; d && !button && !$('video', d); d = d.parentElement) {
+        button = all('[role=button], button', d).filter(function (b) {
+          var icon = $('svg', b);
+          return icon && b.textContent.trim() === icon.textContent.trim();
+        })[0];
+      }
+    }
+    if (button) button.click();
+  }
+
+  /** A dialog that waits for the user's answer. */
+  function blocked() {
+    return all('[role=dialog], [aria-modal=true], [class*=DivModalContainer], tiktok-cookie-banner').some(function (d) {
+      if ($('video', d)) return false;
+      var r = d.getBoundingClientRect();
+      var s = getComputedStyle(d);
+      // The banner element stays in the page after the answer; its buttons go.
+      if (d.shadowRoot) return all('button', d.shadowRoot).some(function (b) { return b.getBoundingClientRect().height > 0; });
+      if (s.display === 'none' || s.opacity === '0' || !(d.innerText || d.textContent).trim()) return false;
+      return r.width > innerWidth * 0.5 && r.height > 120 &&
+             r.top < innerHeight * 0.75 && r.bottom > innerHeight * 0.4;
+    });
+  }
+
+  // ------------------------------------------------------------------- looks
+
+  // Only the video stays visible. Hidden elements still get our clicks, and
+  // hidden layers cost no drawing time.
+  var sheet = new CSSStyleSheet();
+  sheet.replaceSync(
+    'html.ds-clean, html.ds-clean body { background: #000 !important; }' +
+    'html.ds-clean body, html.ds-clean body *, html.ds-clean body *::before, html.ds-clean body *::after {' +
+    ' visibility: hidden !important; backdrop-filter: none !important; }' +
+    'html.ds-clean video { visibility: visible !important; }' +
+    'html.ds-clean video[data-ds] { left: 0 !important; top: 0 !important; width: 100% !important; }' +
+    'html.ds-clean video[data-ds=cover] { object-fit: cover !important; }' +
+    'html.ds-clean video[data-ds=contain] { object-fit: contain !important; }' +
+    (YT ? 'html.ds-clean video[data-ds] { height: calc(100vh - 48px) !important; }' : ''));
+  document.adoptedStyleSheets = document.adoptedStyleSheets.concat(sheet);
+
+  function dress(v) {
+    document.documentElement.classList.toggle('ds-clean', clean && onFeed() && !blocked());
+    if (!v || !v.videoWidth) return;
+    var fit = v.videoHeight / v.videoWidth > 1.5 ? 'cover' : 'contain';
+    if (v.getAttribute('data-ds') !== fit) v.setAttribute('data-ds', fit);
+  }
+
+  // Instagram keeps every passed video open. After about five, the next ones do
+  // not load any more, so videos that are far behind give their data back.
+  var closed = new WeakSet();
+  function release(now) {
+    all('video').forEach(function (v) {
+      var far = v.getBoundingClientRect().top < -1.5 * innerHeight;
+      if (far && v !== now && v.readyState && !closed.has(v)) {
+        closed.add(v);
+        held.delete(v);
+        v.preload = 'none';
+        v.load();
+      } else if (!far && closed.has(v)) {
+        closed.delete(v);
+        v.preload = 'auto';
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------- loop
+
+  function tick() {
+    var v = current();
+    closePromo();
+    dress(v);
+    if (IG) release(v);
+    if (!active) {
+      // Catches videos started by the autoplay attribute.
+      all('video').forEach(freeze);
+      // Instagram loads a video only when it plays. This one is up next.
+      if (v && !v.readyState && v.preload === 'none' && !closed.has(v)) v.preload = 'auto';
+      return;
+    }
+    if (!v) return;
+    var k = keyOf(v);
+    if (k !== key) { key = k; watched = 0; lastTime = v.currentTime; }
+    var d = v.currentTime - lastTime;
+    if (d > 0 && d < 2) watched += d;
+    lastTime = v.currentTime;
+    if (muted) v.muted = true;
+    // Sites mute again while a video starts; later the user's choice wins.
+    else if (unmutedKey !== k) { v.muted = false; if (watched > 1.5) unmutedKey = k; }
+  }
+  setInterval(tick, 250);
+
+  // --------------------------------------------------------------- movement
+
+  function swipe(up) {
+    var c = $('[data-e2e=video-slide-active]') || $('[data-e2e=video-card]');
+    if (!c) return;
+    var h = innerHeight, from = h * (up ? 0.75 : 0.25), to = h * (up ? 0.2 : 0.8);
+    function touch(type, y) {
+      var t = new Touch({ identifier: 1, target: c, clientX: 180, clientY: y, pageX: 180, pageY: y });
+      var on = type === 'touchend' ? [] : [t];
+      c.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: on, targetTouches: on, changedTouches: [t] }));
+    }
+    var step = 0;
+    touch('touchstart', from);
+    var timer = setInterval(function () {
+      step++;
+      touch('touchmove', from + (to - from) * step / 8);
+      if (step === 8) { clearInterval(timer); touch('touchend', to); }
+    }, 12);
+  }
+
+  function scrollReels(direction) {
+    var v = current(), e = v;
+    while (e && !/scroll|auto/.test(getComputedStyle(e).overflowY)) e = e.parentElement;
+    if (!e) return;
+    var height = card(v).getBoundingClientRect().height || e.clientHeight;
+    e.scrollTo({ top: (Math.round(e.scrollTop / height) + direction) * height });
+  }
+
+  function move(direction) {
+    if (TT) return swipe(direction > 0);
+    if (IG) return scrollReels(direction);
+    var b = $('.ytShortsCarouselShortsA11yNavButton' + (direction > 0 ? ':last-of-type' : ''));
+    if (b && !b.disabled) b.click();
+  }
+
+  window.__ds = {
+    active: function (on) {
+      if (on === active) return;
+      active = on;
+      window.dispatchEvent(new Event(on ? 'focus' : 'blur'));
+      if (!on) { all('video').forEach(freeze); return; }
+      unmutedKey = '';
+      var waiting = Array.from(held);
+      held.clear();
+      waiting.forEach(function (pair) {
+        if (pair[0].isConnected) nativePlay.call(pair[0]).then(pair[1].ok, pair[1].fail);
+      });
+      // A site that never asked to play still has to start.
+      setTimeout(function () {
+        var v = current();
+        if (active && v && v.paused && !waiting.length) v.play().catch(function () {});
+      }, 400);
+    },
+    mute: function (on) { muted = on; unmutedKey = ''; },
+    clean: function (on) {
+      clean = on;
+      // Closes the comments that our button opened.
+      var close = on && YT && $('.ytWebScrimHiddenButton');
+      if (close) close.click();
+      dress(current());
+      // The page was smaller while the site's own view was open.
+      if (on && IG) setTimeout(function () { if (clean && onFeed()) scrollReels(0); }, 400);
+    },
+    move: move,
+    toggle: function () {
+      var v = current();
+      if (v) v.paused ? v.play().catch(function () {}) : v.pause();
+    },
+    seek: function (part) { var v = current(); if (v && isFinite(v.duration)) v.currentTime = v.duration * part; },
+    like: function (on) {
+      var b = buttons(current()).like;
+      if (b && isLiked(b) !== on) b.click();
+    },
+    comments: function () { var b = buttons(current()).comment; if (b) b.click(); },
+    state: function () {
+      var v = current(), o = describe(v);
+      o.key = keyOf(v);
+      o.feed = onFeed() && !!v;
+      o.blocked = blocked();
+      o.active = active;
+      o.loaded = !!v && v.readyState >= 2;
+      o.paused = !v || v.paused;
+      o.time = v ? v.currentTime : 0;
+      o.duration = v && isFinite(v.duration) ? v.duration : 0;
+      o.watched = watched;
+      return JSON.stringify(o);
+    }
+  };
+  tick();
+})();

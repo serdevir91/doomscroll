@@ -1,13 +1,11 @@
 """Draws every launcher icon and the README banner (macOS font). Needs Pillow."""
 
-import json
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 RES = ROOT / "android/app/src/main/res"
-IOS = ROOT / "ios/Runner/Assets.xcassets/AppIcon.appiconset"
 COLORS = ["#25F4EE", "#FFFFFF", "#FF3B5C"]
 
 
@@ -56,15 +54,6 @@ adaptive.mkdir(exist_ok=True)
     <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
 </adaptive-icon>
 """)
-(RES / "values/colors.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="ic_launcher_background">#0B0B0F</color>
-</resources>
-""")
-
-for entry in json.loads((IOS / "Contents.json").read_text())["images"]:
-    side = round(float(entry["size"].split("x")[0]) * int(entry.get("scale", "1x")[0]))
-    icon.resize((side, side), Image.LANCZOS).save(IOS / entry["filename"])
 
 banner = Image.new("RGB", (1280, 400), "#0B0B0F")
 logo = mark(360, 1.15)
