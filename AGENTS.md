@@ -18,6 +18,8 @@ Android app that mixes TikTok, Instagram Reels and YouTube Shorts in one vertica
 - YouTube's next Short waits as a background picture of `.carousel-item`; TikTok's still pictures keep the site's own fit.
 - Never pause a background page's video in a way the site can see: Instagram takes it as a user pause and never resumes. `play()` calls are held until the page is in front.
 - Instagram plays only when `document.hasFocus()` is true, loads the next video only on play (`preload` is set to `auto` for the waiting one), and stops loading after about 5 open videos (`release` gives far ones back).
+- Instagram's reels are absolute rows that keep their old distance (`translate3d`) when the page changes size; `space`, `align` and `settle` put one whole reel back on screen. Its address stays at the first reel when signed out; `reelCode` makes the code from the player's number.
+- Instagram's comment button does nothing in our pages. Comments are the page `/p/<code>/comments/` in a sheet (`Cmd::Sheet`), which needs a sign-in. Signed out, TikTok's own comment button only shows an endless spinner, so the app asks for a sign-in there too.
 - Shorts keeps its `<video>` one screen above the viewport until the first play. Videos by several creators have a name but no link.
 - TikTok writes the video id only in React props. Its cookie banner element stays after the answer; look at its buttons.
 - Signed out, TikTok ends after about 2 videos and Instagram after about 7 ("Sign up", "Open app"). The site leaves the mix and the user is told once. Do not work around the limit; sign in. A connected site that stops reloads its feed.

@@ -84,6 +84,13 @@ impl Site {
         }
     }
 
+    /// Page with only the comments of a video. The other sites show them over the
+    /// video; on Instagram the button in the feed does nothing in a small page.
+    pub fn comments_url(self, url: &str) -> Option<String> {
+        let code = url.strip_prefix("https://www.instagram.com/reel/").filter(|_| self == Site::Reels)?;
+        Some(format!("https://www.instagram.com/p/{}/comments/", code.trim_end_matches('/')))
+    }
+
     /// Address that opens a saved video inside the site's own feed.
     pub fn video_url(self, url: &str) -> String {
         match self {
@@ -204,6 +211,14 @@ mod tests {
         assert!(sign_in_app("snssdk1233://feed").is_none());
         assert!(sign_in_app("https://www.tiktok.com/login").is_none());
         assert!(sign_in_app("intent://login#Intent;end").is_none());
+    }
+
+    #[test]
+    fn only_instagram_has_a_page_for_comments() {
+        let url = Site::Reels.comments_url("https://www.instagram.com/reel/DhLA4hexjKq/");
+        assert_eq!(url.as_deref(), Some("https://www.instagram.com/p/DhLA4hexjKq/comments/"));
+        assert_eq!(Site::Reels.comments_url(""), None);
+        assert_eq!(Site::Shorts.comments_url("https://www.youtube.com/shorts/a"), None);
     }
 
     #[test]

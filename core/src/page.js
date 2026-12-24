@@ -99,8 +99,9 @@
     if (!c) return {};
     if (TT) return { like: $('[data-e2e=like-icon]', c), comment: $('[data-e2e=comment-icon]', c) };
     if (YT) {
-      var b = all('reel-action-bar-view-model button', c);
-      return { like: $('like-button-view-model button', c), comment: b[1] };
+      // An ad has no like button, so the places in the bar count, not the buttons.
+      var bar = all('reel-action-bar-view-model > *', c);
+      return { like: $('like-button-view-model button', c), comment: bar[1] && $('button', bar[1]) };
     }
     // Instagram: the labels are translated, so the order of the column counts.
     var column = all('[role=button]', c).filter(function (e) {
@@ -125,9 +126,28 @@
     });
   }
 
+  /**
+   * The code in the address of one reel. Instagram changes the address late or not
+   * at all, but its player knows the number, and the code is that number in base 64.
+   */
+  function reelCode(v) {
+    var name = v && Object.keys(v).filter(function (k) { return k.indexOf('__reactFiber') === 0; })[0];
+    for (var f = name && v[name], i = 0; f && i < 40; f = f.return, i++) {
+      var p = f.memoizedProps || {};
+      var id = /^(?:POLARIS_)?(\d{15,})$/.exec(p.videoFBID || p.mediaId || '');
+      if (!id) continue;
+      var out = '';
+      for (var n = BigInt(id[1]); n > 0n; n /= 64n) {
+        out = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'[Number(n % 64n)] + out;
+      }
+      return out;
+    }
+    return '';
+  }
+
   function videoId() {
     if (YT) return (/^\/shorts\/([\w-]+)/.exec(location.pathname) || [])[1] || '';
-    if (IG) return (/^\/reels?\/([\w-]+)/.exec(location.pathname) || [])[1] || '';
+    if (IG) return reelCode(current()) || (active && (/^\/reels?\/([\w-]+)/.exec(location.pathname) || [])[1]) || '';
     // TikTok writes the number of a feed video nowhere in the page, only in the
     // properties of its own component.
     var c = $('[data-e2e=video-slide-active]');
@@ -182,7 +202,7 @@
       // Instagram removes the still picture when the video starts.
       if (photo) posters[keyOf(v)] = photo.src;
       o.poster = posters[keyOf(v)] || '';
-      if (active && id) o.url = 'https://www.instagram.com/reel/' + id + '/';
+      if (id) o.url = 'https://www.instagram.com/reel/' + id + '/';
     } else {
       link = $('.ytReelChannelBarViewModelHost a[href^="/@"]', c) || $('a[href^="/@"]', c);
       o.author = link ? decodeURIComponent(link.getAttribute('href').slice(2).split('/')[0]) : '';
@@ -321,7 +341,7 @@
     var v = current();
     closePromo();
     dress(v);
-    if (IG) release(v);
+    if (IG) { release(v); settle(v); }
     if (!active) {
       // Catches videos started by the autoplay attribute.
       all('video').forEach(freeze);
@@ -364,9 +384,70 @@
     }, 12);
   }
 
-  function scrollReels(direction, seen) {
-    var v = current(), e = v;
+  function scroller(e) {
     while (e && !/scroll|auto/.test(getComputedStyle(e).overflowY)) e = e.parentElement;
+    return e;
+  }
+
+  // Instagram's reels get a new height with the page, but the list keeps its old
+  // place and often the old distance between the reels, so two half videos would
+  // be on screen. This is the reel to go back to.
+  var anchor = null, restTop = -1, touched = false;
+
+  /** How far a reel is from its place at the top of the list. */
+  function offset(v) {
+    var e = v && v.isConnected && scroller(v);
+    return e ? card(v).getBoundingClientRect().top - e.getBoundingClientRect().top : 0;
+  }
+
+  /** Puts the reels one page height apart, as the site does after its next change. */
+  function space(v) {
+    var c = v && v.isConnected && card(v);
+    if (!c || c === document) return;
+    var rows = [].slice.call(c.parentElement.children).map(function (x) {
+      var at = /^translate3d\(0px, ([\d.]+)px, 0px\)$/.exec(x.style.transform);
+      return x.style.transform === 'none' ? { e: x, top: 0 } : at && { e: x, top: +at[1] };
+    }).filter(Boolean).sort(function (a, b) { return a.top - b.top; });
+    if (rows.length < 2) return;
+    var old = rows[1].top - rows[0].top, height = c.getBoundingClientRect().height;
+    if (old < 100 || height < 100 || Math.abs(old - height) < 1) return;
+    var first = Math.round(rows[0].top / old);
+    rows.forEach(function (x, i) {
+      x.e.style.transform = first + i ? 'translate3d(0px, ' + (first + i) * height + 'px, 0px)' : 'none';
+    });
+  }
+
+  function align() {
+    if (!onFeed()) return;
+    space(anchor);
+    var d = offset(anchor);
+    if (Math.abs(d) > 1) scroller(anchor).scrollTop += d;
+  }
+
+  /** Keeps one whole reel on screen when nothing moves. */
+  function settle(v) {
+    var e = v && scroller(v);
+    if (!e || !onFeed()) return;
+    var still = !touched && e.scrollTop === restTop;
+    restTop = e.scrollTop;
+    if (Math.abs(offset(v)) <= 2) anchor = v;
+    if (still) { anchor = v; align(); restTop = e.scrollTop; }
+  }
+
+  if (IG) {
+    addEventListener('resize', function () {
+      align();
+      // The site changes the heights a moment later.
+      [60, 250, 600].forEach(function (t) { setTimeout(align, t); });
+    });
+    addEventListener('touchstart', function () { touched = true; }, true);
+    ['touchend', 'touchcancel'].forEach(function (t) {
+      addEventListener(t, function (e) { touched = e.touches.length > 0; restTop = -1; }, true);
+    });
+  }
+
+  function scrollReels(direction, seen) {
+    var v = current(), e = scroller(v);
     if (!e) return;
     var height = card(v).getBoundingClientRect().height || e.clientHeight;
     e.scrollTo({ top: (Math.round(e.scrollTop / height) + direction) * height, behavior: seen ? 'smooth' : 'auto' });
@@ -481,8 +562,6 @@
       var close = on && YT && $('.ytWebScrimHiddenButton');
       if (close) close.click();
       dress(current());
-      // The page was smaller while the site's own view was open.
-      if (on && IG) setTimeout(function () { if (clean && onFeed()) scrollReels(0); }, 400);
     },
     move: function (n) { move(n, false); },
     roll: function (n) { move(n, true); },
@@ -501,6 +580,8 @@
       o.key = keyOf(v);
       o.feed = onFeed() && !!v;
       o.blocked = blocked();
+      var talk = buttons(v).comment;
+      o.no_comments = !!talk && (talk.disabled || talk.getAttribute('aria-disabled') === 'true');
       o.active = active;
       o.loaded = !!v && v.readyState >= 2;
       o.paused = !v || v.paused;

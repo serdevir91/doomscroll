@@ -97,7 +97,7 @@ Version 0.1.0 was a Flutter app. arm64 release builds on the same emulator:
 - Google may refuse sign-in inside a WebView. Shorts then works signed out.
 - Signed out, Instagram and TikTok search only their public pages, which hold fewer videos.
 - Signed out, TikTok and Instagram end their feeds after a few videos. They leave the mix until you connect them.
-- Comments open in the site's own view.
+- YouTube and TikTok show comments in the site's own view, Instagram's open over the video. TikTok and Instagram need a sign-in for them.
 - A redesign of one of the sites can break it here until the app is updated.
 - Android only.
 

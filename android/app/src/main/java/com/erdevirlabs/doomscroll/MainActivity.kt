@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -54,6 +55,8 @@ class MainActivity : Activity(), Host {
     private var bottom = 0
     private var resumed = false
     private var drawnSites = ""
+    private var sheet: LinearLayout? = null
+    private var sheetWeb: WebView? = null
     private var drawnSearch = 0L
     private var touching = false
 
@@ -96,7 +99,7 @@ class MainActivity : Activity(), Host {
         pages = Pages(this, script, { send(it) }) {
             // The page process died; start it again.
             if (resumed) room = 3
-            handler.post { pages.destroy(); mode = ""; build(); send(start()); go(at) }
+            handler.post { closeSheet(); pages.destroy(); mode = ""; build(); send(start()); go(at) }
         }
         feed = Feed(this, pages, { send(it) }, ::more)
         screen = FrameLayout(this).apply { visibility = View.GONE; isClickable = true }
@@ -148,6 +151,11 @@ class MainActivity : Activity(), Host {
             val p = layoutParams as FrameLayout.LayoutParams
             if (p.topMargin != t || p.bottomMargin != b) { p.topMargin = t; p.bottomMargin = b; layoutParams = p }
         }
+        sheet?.let {
+            // The keyboard moves only the comments, not the video behind them.
+            it.margins(top, bottom)
+            return
+        }
         pages.margins(if (site) top else 0, if (site) bottom + dp(BAR) else bottom)
         feed.margins(0, bottom + dp(BAR))
         feed.insets(top)
@@ -191,6 +199,7 @@ class MainActivity : Activity(), Host {
             "account" -> pages.account(site, store(c))
             "forget" -> pages.forget(site, store(c))
             "stores" -> pages.clean(c.getJSONArray("names"))
+            "sheet" -> openSheet(site, c.getString("url"))
             "open_app" -> openApp(c.getString("url"), c.getJSONArray("apps"))
             "search" -> pages.search(site, c.getString("url"))
             "search_end" -> pages.endSearch()
@@ -202,6 +211,48 @@ class MainActivity : Activity(), Host {
     }
 
     private fun store(c: JSONObject) = if (c.isNull("store")) null else c.getString("store")
+
+    /** The comments, over the lower part of the video that plays on. */
+    private fun openSheet(site: String, url: String) {
+        closeSheet()
+        val web = pages.sheet(site, url) { closeSheet() }
+        val bar = row(label("Comments", 16f, Color.WHITE, true).fill(),
+            icon(R.drawable.ic_close, 22, Color.WHITE).pad(11, 11).size(44, 44).button("Close comments", radius = 22) { closeSheet() }).apply {
+            setPadding(dp(16), dp(4), dp(6), dp(4))
+        }
+        val box = column(bar, web.apply { layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f) }).apply {
+            background = GradientDrawable().apply {
+                setColor(0xFF16161B.toInt()); val r = dp(16).toFloat(); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+            isClickable = true
+        }
+        sheetWeb = web
+        sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(View(this@MainActivity).apply { contentDescription = "Close comments"; setOnClickListener { closeSheet() } },
+                LinearLayout.LayoutParams(MATCH, 0, 3f))
+            addView(box, LinearLayout.LayoutParams(MATCH, 0, 7f))
+        }
+        root.addView(sheet, root.indexOfChild(notice), frame(MATCH, MATCH))
+        layout()
+        box.translationY = root.height * 0.7f
+        box.animate().translationY(0f).setDuration(220).start()
+        cover()
+    }
+
+    private fun closeSheet(): Boolean {
+        val old = sheet ?: return false
+        val web = sheetWeb
+        sheet = null
+        sheetWeb = null
+        hideKeyboard()
+        root.removeView(old)
+        // Later, because this can run inside a call of the page.
+        handler.post { web?.destroy() }
+        cover()
+        layout()
+        return true
+    }
 
     /** Hands the sign-in link to the site's own app; the page waits for its answer. */
     private fun openApp(url: String, apps: JSONArray) {
@@ -258,6 +309,7 @@ class MainActivity : Activity(), Host {
         val before = at
         at = to
         hideKeyboard()
+        closeSheet()
         // The results stay; only the pages behind them close.
         if (before == "search" && to != "search") send(ev("search_end"))
         Palette.apply(this, ui.optString("theme"))
@@ -299,7 +351,7 @@ class MainActivity : Activity(), Host {
                 if (yes) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         access(pages, mode == "site")
-        access(feed, !on)
+        access(feed, !on && sheet == null)
     }
 
     /** The video plays only while the feed is on screen. */
@@ -400,6 +452,7 @@ class MainActivity : Activity(), Host {
     }
 
     override fun onDestroy() {
+        closeSheet()
         super.onDestroy()
         updater.close()
         shop.close()
@@ -414,6 +467,7 @@ class MainActivity : Activity(), Host {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            sheet != null -> sheetWeb?.takeIf { it.canGoBack() }?.goBack() ?: closeSheet()
             pages.popupBack() -> Unit
             mode == "site" -> pages.page()?.let { if (it.canGoBack() && !ui.optString("key").isNotEmpty()) it.goBack() else send(ev("close_site")) }
             at == "connect" && !ui.optBoolean("ready") -> go("welcome")

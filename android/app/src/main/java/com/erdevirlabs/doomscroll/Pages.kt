@@ -265,6 +265,21 @@ class Pages(
     /** Back button inside the sign-in window. */
     fun popupBack(): Boolean = popup?.let { if (it.canGoBack()) it.goBack() else closePopup(); true } ?: false
 
+    // ---------------------------------------------------------------- comments
+
+    /** A page of the same account for the sheet over the video; `done` when the site goes back to the video. */
+    fun sheet(site: String, url: String, done: () -> Unit) = view(site, stores[site]).apply {
+        var arrived = false
+        webViewClient = object : Client(site) {
+            override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) {
+                val path = Uri.parse(url).path.orEmpty()
+                if (path.endsWith("/comments/")) arrived = true
+                else if (arrived && Regex("/(p|reels?)/[^/]+/?").matches(path)) done()
+            }
+        }
+        loadUrl(url)
+    }
+
     // ------------------------------------------------------------------ search
 
     /** The search runs on pages of its own, so the feed keeps its place. */

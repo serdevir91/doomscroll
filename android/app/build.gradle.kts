@@ -17,8 +17,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // 0.1.0 used codes up to 4001 (one per ABI).
-        versionCode = 6100
-        versionName = "0.4.0"
+        versionCode = 6200
+        versionName = "0.4.1"
         // Updater test only: -PtestVersionCode=4999 -PtestVersionName=0.0.1 builds an "old" app.
         (findProperty("testVersionCode") as String?)?.let { versionCode = it.toInt() }
         (findProperty("testVersionName") as String?)?.let { versionName = it }

@@ -67,6 +67,8 @@ pub struct PageState {
     ad: bool,
     likes: String,
     comments: String,
+    /// The creator turned them off.
+    no_comments: bool,
     liked: bool,
     /// The signed-in user's name on the site.
     me: String,
@@ -130,6 +132,11 @@ pub enum Cmd {
     /// The cookie stores in use; others can go.
     Stores {
         names: Vec<String>,
+    },
+    /// Opens an address over the lower part of the video, which plays on.
+    Sheet {
+        site: Site,
+        url: String,
     },
     OpenApp {
         url: String,
@@ -608,9 +615,19 @@ impl App {
             }
             Event::Comments => {
                 if let Some(f) = self.front {
-                    self.open = true;
-                    self.eval(f, "clean(false)");
-                    self.eval(f, "comments()");
+                    if self.pages[&f].state.no_comments {
+                        self.notice("This video has no comments.");
+                    } else if f.site != Site::Shorts && !self.logins[&f.site].signed {
+                        self.notice(format!("Connect {} to see its comments.", f.site.label()));
+                    } else if f.site != Site::Reels {
+                        self.open = true;
+                        self.eval(f, "clean(false)");
+                        self.eval(f, "comments()");
+                    } else if let Some(url) = f.site.comments_url(&self.pages[&f].state.url) {
+                        self.cmds.push(Cmd::Sheet { site: f.site, url });
+                    } else {
+                        self.notice("The site has not given this video a link yet.");
+                    }
                 }
             }
             Event::Share => {
@@ -1784,6 +1801,29 @@ mod tests {
         assert_eq!(p.run(20)["ui"]["mode"], "empty");
         p.blocked = Site::ALL.map(|s| (s, false)).into();
         assert_eq!(p.run(3)["ui"]["mode"], "feed");
+    }
+
+    #[test]
+    fn instagram_comments_open_over_the_video() {
+        let mut p = Phone::new("comments");
+        p.send(json!({"t": "boost", "site": "tiktok", "value": 0.0}));
+        p.send(json!({"t": "boost", "site": "shorts", "value": 0.0}));
+        p.send(json!({"t": "start"}));
+        p.run(3);
+        let reels = Tab::first(Site::Reels);
+        p.app.page(reels).state.url = "https://www.instagram.com/reel/abc/".into();
+        let cmd = |out: &Value, name: &str| {
+            out["cmds"].as_array().unwrap().iter().find(|c| c["c"] == name).cloned().unwrap_or_default()
+        };
+        let out = p.send(json!({"t": "comments"}));
+        assert!(cmd(&out, "notice")["text"].as_str().unwrap().contains("Connect Instagram"));
+        p.app.page(reels).state.no_comments = true;
+        assert!(cmd(&p.send(json!({"t": "comments"})), "notice")["text"].as_str().unwrap().contains("no comments"));
+        p.app.page(reels).state.no_comments = false;
+        p.app.login(Site::Reels).signed = true;
+        let out = p.send(json!({"t": "comments"}));
+        assert_eq!(cmd(&out, "sheet")["url"], "https://www.instagram.com/p/abc/comments/");
+        assert_eq!(p.run(1)["ui"]["mode"], "feed");
     }
 
     #[test]
