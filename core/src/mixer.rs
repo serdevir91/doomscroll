@@ -14,6 +14,8 @@ const LEARNING_RATE: f64 = 0.12;
 const MIN_SHARE: f64 = 0.12;
 /// The same site never shows more than this many videos in a row.
 const MAX_STREAK: u32 = 2;
+/// Another site can slide in at once, so the site on screen wins less often.
+const AGAIN: f64 = 0.4;
 /// Tags and creators kept; the least used are dropped.
 const MAX_TOPICS: usize = 400;
 const START: f64 = 0.5;
@@ -50,6 +52,16 @@ impl Default for Mixer {
     }
 }
 
+impl Mixer {
+    /// A stored mix may miss a site; without this the app could never start again.
+    pub fn complete(&mut self) {
+        for s in Site::ALL {
+            self.score.entry(s).or_insert(START);
+            self.boost.entry(s).or_insert(1.0);
+        }
+    }
+}
+
 /// Enjoyment of one video, 0 to 1.
 pub fn rate(watched: f64, duration: f64, liked: bool) -> f64 {
     if liked {
@@ -73,19 +85,11 @@ pub fn topics_of(site: Site, author: &str, caption: &str) -> Vec<String> {
         .map(|t| format!("#{t}"))
         .collect();
     if !author.is_empty() {
-        out.push(format!("{}@{}", serde_name(site), author.to_lowercase()));
+        out.push(format!("{}@{}", site.name(), author.to_lowercase()));
     }
     out.sort();
     out.dedup();
     out
-}
-
-fn serde_name(site: Site) -> &'static str {
-    match site {
-        Site::Tiktok => "tiktok",
-        Site::Reels => "reels",
-        Site::Shorts => "shorts",
-    }
 }
 
 /// Tags that creators add for reach; they say nothing about the video.
@@ -176,6 +180,9 @@ impl Mixer {
         for (site, topics) in waiting {
             if let Some(v) = share.get_mut(site) {
                 *v *= 0.25 + 1.5 * self.affinity(topics);
+                if Some(*site) == self.last {
+                    *v *= AGAIN;
+                }
             }
         }
         let mut left = roll * share.values().sum::<f64>();

@@ -254,16 +254,47 @@
     ' visibility: hidden !important; backdrop-filter: none !important; }' +
     'html.ds-clean video { visibility: visible !important; }' +
     'html.ds-clean video[data-ds] { left: 0 !important; top: 0 !important; width: 100% !important; }' +
-    'html.ds-clean video[data-ds=cover] { object-fit: cover !important; }' +
-    'html.ds-clean video[data-ds=contain] { object-fit: contain !important; }' +
-    (YT ? 'html.ds-clean video[data-ds] { height: calc(100vh - 48px) !important; }' : ''));
+    'html.ds-clean img[data-ds] { visibility: visible !important; width: 100% !important; }' +
+    'html.ds-clean video[data-ds=cover], html.ds-clean img[data-ds=cover] { object-fit: cover !important; }' +
+    'html.ds-clean video[data-ds=contain], html.ds-clean img[data-ds=contain] { object-fit: contain !important; }' +
+    // The next Short waits with its first picture in the background of its place.
+    (YT ? 'html.ds-clean video[data-ds] { height: calc(100vh - 48px) !important; }' +
+          'html.ds-clean .carousel-item { visibility: visible !important; }' : ''));
   document.adoptedStyleSheets = document.adoptedStyleSheets.concat(sheet);
 
   function dress(v) {
     document.documentElement.classList.toggle('ds-clean', clean && onFeed() && !blocked());
-    if (!v || !v.videoWidth) return;
-    var fit = v.videoHeight / v.videoWidth > 1.5 ? 'cover' : 'contain';
-    if (v.getAttribute('data-ds') !== fit) v.setAttribute('data-ds', fit);
+    if (!onFeed()) return;
+    if (YT) { if (v) fit(v, v.videoWidth, v.videoHeight); return; }
+    var videos = all('video');
+    videos.forEach(function (x) { fit(x, x.videoWidth, x.videoHeight); });
+    // The still picture fills the time until a video has its first frame.
+    all('img').forEach(function (i) {
+      var r = i.getBoundingClientRect();
+      if (r.height < innerHeight * 0.6 || r.width < innerWidth * 0.8 || Math.abs(r.top) > innerHeight * 1.5) return;
+      var plays = videos.some(function (x) {
+        return x.readyState > 1 && x.currentTime > 0 && Math.abs(x.getBoundingClientRect().top - r.top) < 90;
+      });
+      if (plays) i.removeAttribute('data-ds');
+      // TikTok's pictures are small squares at times, but it fits them to the video.
+      else if (TT) i.setAttribute('data-ds', 'own');
+      else fit(i, i.naturalWidth, i.naturalHeight);
+    });
+  }
+
+  function fit(e, width, height) {
+    if (!width) return;
+    var how = height / width > 1.5 ? 'cover' : 'contain';
+    if (e.getAttribute('data-ds') !== how) e.setAttribute('data-ds', how);
+  }
+
+  /** Instagram loads a video only when it plays; the next one has to be ready before. */
+  function preload(v) {
+    var top = v.getBoundingClientRect().top, h = innerHeight;
+    all('video').forEach(function (x) {
+      var d = x.getBoundingClientRect().top - top;
+      if (d > h * 0.5 && d < h * 1.5 && x.preload === 'none' && !x.readyState) x.preload = 'auto';
+    });
   }
 
   // Instagram keeps every passed video open. After about five, the next ones do
@@ -304,6 +335,7 @@
     var d = v.currentTime - lastTime;
     if (d > 0 && d < 2) watched += d;
     lastTime = v.currentTime;
+    if (IG && watched > 0.7) preload(v);
     if (muted) v.muted = true;
     // Sites mute again while a video starts; later the user's choice wins.
     else if (unmutedKey !== k) { v.muted = false; if (watched > 1.5) unmutedKey = k; }
@@ -330,22 +362,99 @@
     }, 12);
   }
 
-  function scrollReels(direction) {
+  function scrollReels(direction, seen) {
     var v = current(), e = v;
     while (e && !/scroll|auto/.test(getComputedStyle(e).overflowY)) e = e.parentElement;
     if (!e) return;
     var height = card(v).getBoundingClientRect().height || e.clientHeight;
-    e.scrollTo({ top: (Math.round(e.scrollTop / height) + direction) * height });
+    e.scrollTo({ top: (Math.round(e.scrollTop / height) + direction) * height, behavior: seen ? 'smooth' : 'auto' });
   }
 
-  function move(direction) {
+  /** Goes to the next or last video; `seen` when the user watches it happen. */
+  function move(direction, seen) {
     if (TT) return swipe(direction > 0);
-    if (IG) return scrollReels(direction);
+    if (IG) return scrollReels(direction, seen);
     var b = $('.ytShortsCarouselShortsA11yNavButton' + (direction > 0 ? ':last-of-type' : ''));
     if (b && !b.disabled) b.click();
   }
 
+  // ----------------------------------------------------------------- account
+
+  // The user's name on the site, so that several accounts can be told apart.
+  var myName = '', nextLook = 0;
+  function me() {
+    if (myName || Date.now() < nextLook) return myName;
+    nextLook = Date.now() + 5000;
+    try {
+      if (TT) {
+        var data = JSON.parse($('#__UNIVERSAL_DATA_FOR_REHYDRATION__').textContent);
+        myName = data.__DEFAULT_SCOPE__['webapp.app-context'].user.uniqueId || '';
+      } else if (IG) {
+        // The last link of the bar at the bottom is the user's own page.
+        var mine = all('a[href^="/"]').filter(function (a) {
+          var r = a.getBoundingClientRect();
+          return /^\/[\w.]+\/$/.test(a.getAttribute('href')) && $('img', a) &&
+                 r.left > innerWidth * 0.75 && r.bottom > innerHeight - 90 && r.bottom < innerHeight + 10;
+        })[0];
+        myName = mine ? mine.getAttribute('href').split('/')[1] : '';
+      }
+    } catch (e) {}
+    return myName;
+  }
+
+  // ------------------------------------------------------------------ search
+
+  /** Videos on a search page of the site. */
+  function results() {
+    var out = [];
+    function add(url, author, caption, img) {
+      var poster = img ? img.currentSrc || img.src : '';
+      if (url) out.push({ url: url, author: author || '', caption: caption || '', poster: poster.indexOf('https:') === 0 ? poster : '' });
+    }
+    if (YT) {
+      all('a[href^="/shorts/"]').forEach(function (a) {
+        var title = $('h3', a);
+        var id = a.getAttribute('href').split(/[/?&]/)[2];
+        // Pictures further down load only on scrolling; this address always has one.
+        if (title) add('https://www.youtube.com/shorts/' + id, '', text(title), { src: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg' });
+      });
+    } else if (IG) {
+      all('a[href*="/reel/"]').forEach(function (a) {
+        var id = (/\/reel\/([\w-]+)/.exec(a.getAttribute('href')) || [])[1], img = $('img', a);
+        var author = (/^\/([\w.]+)\/reel\//.exec(a.getAttribute('href')) || [])[1];
+        if (id && img) add('https://www.instagram.com/reel/' + id + '/', author, img.alt, img);
+      });
+    } else {
+      all('[data-e2e=video] img').forEach(function (img) {
+        var link = img.closest('[data-key-interaction], [data-e2e=video-item]');
+        link = link && $('a[href*="/video/"]', link);
+        var m = link && /\/@([^/]+)\/video\/(\d+)/.exec(link.getAttribute('href'));
+        // On some pages only the component behind the picture knows the number.
+        var author = m ? m[1] : (/\(@([\w.]+)\)/.exec(img.alt) || [])[1];
+        var id = m ? m[2] : itemId(img);
+        var caption = (/: "(.*)"$/.exec(img.alt) || [])[1] || (link && link.title.replace(/\s*\| TikTok$/, '')) || img.alt;
+        if (author && id) add('https://www.tiktok.com/@' + author + '/video/' + id, author, caption, img);
+      });
+    }
+    return JSON.stringify(out);
+  }
+
+  function itemId(el) {
+    for (var up = 0; el && up < 4; up++, el = el.parentElement) {
+      var name = Object.keys(el).filter(function (k) { return k.indexOf('__reactFiber') === 0; })[0];
+      for (var f = name && el[name], i = 0; f && i < 14; f = f.return, i++) {
+        var p = f.memoizedProps || {};
+        var id = [p.itemId, p.video_id, p.etVideoShowParams && p.etVideoShowParams.itemId, p.schemeParams && p.schemeParams.id]
+          .filter(function (x) { return /^\d{15,}$/.test(x); })[0];
+        if (id) return String(id);
+      }
+    }
+    return '';
+  }
+
   window.__ds = {
+    results: results,
+    more: function () { scrollTo(0, document.documentElement.scrollHeight); },
     active: function (on) {
       if (on === active) return;
       active = on;
@@ -373,7 +482,8 @@
       // The page was smaller while the site's own view was open.
       if (on && IG) setTimeout(function () { if (clean && onFeed()) scrollReels(0); }, 400);
     },
-    move: move,
+    move: function (n) { move(n, false); },
+    roll: function (n) { move(n, true); },
     toggle: function () {
       var v = current();
       if (v) v.paused ? v.play().catch(function () {}) : v.pause();
@@ -395,6 +505,7 @@
       o.time = v ? v.currentTime : 0;
       o.duration = v && isFinite(v.duration) ? v.duration : 0;
       o.watched = watched;
+      o.me = me();
       return JSON.stringify(o);
     }
   };

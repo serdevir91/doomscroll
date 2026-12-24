@@ -4,13 +4,13 @@
 //! makes no decisions of its own.
 
 use crate::mixer;
-use crate::profile::{self, Profile, Video};
-use crate::site::{Site, may_open};
+use crate::profile::{self, Accounts, Profile, Video, Writer};
+use crate::site::{Site, may_open, sign_in_app};
 use crate::update;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A site that shows no new video after this time wants something from the user.
 const MOVE_TIMEOUT: u64 = 6_000;
@@ -25,7 +25,16 @@ const TROUBLE_DELAY: u64 = 1_500;
 /// A connected site that stopped starts over after this time.
 const RESTART: u64 = 20_000;
 const BACK_TIMEOUT: u64 = 1_500;
+/// A site that did not follow the finger gets a push after this time.
+const NUDGE: u64 = 600;
 const SAVE_EVERY: u64 = 15_000;
+/// Time a site gets to store its session after a sign-in.
+const SIGNED_IN: u64 = 2_500;
+/// The page of the next swipe is chosen, and kept drawn, this long after a slide...
+const CHOOSE_AFTER: u64 = 1_200;
+/// ...or later, while other sites still load.
+const CHOOSE_LATEST: u64 = 4_000;
+const SEARCH_TIMEOUT: u64 = 10_000;
 
 /// Report of page.js.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -50,6 +59,8 @@ pub struct PageState {
     likes: String,
     comments: String,
     liked: bool,
+    /// The signed-in user's name on the site.
+    me: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -66,14 +77,18 @@ pub enum Cmd {
     /// The page that a drag pulls in; None when nothing waits.
     Peek {
         site: Option<Site>,
+        /// The other video is on the page in front: the finger moves the site itself.
+        inside: bool,
     },
-    /// `cut`, `up`, or `wait_up` / `wait_down`: the old video leaves, the new one
-    /// comes in after `Reveal`.
+    /// `cut`, `up`, `wait_down`: the old video leaves, the new one comes in after
+    /// `Reveal`, or `roll`: the site itself scrolls to the video.
     Front {
         site: Site,
         via: &'static str,
     },
     Reveal,
+    /// Hides the page in front while it loads another video.
+    Cover,
     /// Pages that are not drawn cost no processor time.
     Show {
         site: Site,
@@ -89,12 +104,40 @@ pub enum Cmd {
     Keep {
         url: String,
     },
+    /// Gives the site's page the cookie store of another account; None is the app's own.
+    Account {
+        site: Site,
+        store: Option<String>,
+    },
+    /// Signs out one account.
+    Forget {
+        site: Site,
+        store: Option<String>,
+    },
+    /// The cookie stores in use; others can go.
+    Stores {
+        names: Vec<String>,
+    },
+    OpenApp {
+        url: String,
+        apps: Vec<&'static str>,
+    },
+    /// Opens a page of its own for the search on one site.
+    Search {
+        site: Site,
+        url: String,
+    },
+    SearchEnd,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Event {
-    Start,
+    Start {
+        /// The phone can keep several accounts per site.
+        #[serde(default)]
+        many: bool,
+    },
     Tick,
     Foreground {
         on: bool,
@@ -121,6 +164,9 @@ enum Event {
     Drop {
         up: bool,
         commit: bool,
+        /// The site felt the finger and moves by itself.
+        #[serde(default)]
+        felt: bool,
     },
     Settled,
     Toggle,
@@ -143,6 +189,42 @@ enum Event {
     SignIn {
         site: Site,
     },
+    AddAccount {
+        site: Site,
+    },
+    SwitchAccount {
+        site: Site,
+        id: u32,
+    },
+    RemoveAccount {
+        site: Site,
+        id: u32,
+    },
+    /// The user's own page on the site.
+    OpenMe {
+        site: Site,
+    },
+    OpenAuthor {
+        site: Site,
+        name: String,
+    },
+    /// A link that no web page can show.
+    Link {
+        site: Site,
+        url: String,
+    },
+    Search {
+        words: String,
+    },
+    Found {
+        site: Site,
+        items: Vec<Video>,
+    },
+    OpenSearch {
+        site: Site,
+    },
+    SearchEnd,
+    ClearSearches,
     CloseSite,
     Play {
         site: Site,
@@ -191,6 +273,10 @@ struct Page {
     /// The user knows that the site stopped.
     warned: bool,
     signing_in: bool,
+    /// When a finished sign-in returns to the feed.
+    connected: Option<u64>,
+    /// Number of an account that is being added.
+    trial: Option<u32>,
     signed: bool,
     told: bool,
     shown: bool,
@@ -200,13 +286,33 @@ struct Wait {
     from: String,
     since: Option<u64>,
     step: i32,
+    nudge: Option<u64>,
     /// Key and address of the last video, for a site that cannot scroll back to it.
     want: Option<(String, String)>,
 }
 
+/// Search on all sites at once.
+#[derive(Default)]
+struct Search {
+    words: String,
+    /// Changes with every new result.
+    version: u64,
+    sites: BTreeMap<Site, Found>,
+}
+
+#[derive(Default)]
+struct Found {
+    items: Vec<Video>,
+    /// Addresses still to try, the current one first.
+    urls: Vec<String>,
+    since: u64,
+}
+
 pub struct App {
-    file: PathBuf,
+    writer: Writer,
     profile: Profile,
+    search: Search,
+    many: bool,
     pages: BTreeMap<Site, Page>,
     front: Option<Site>,
     /// Chosen when a drag starts.
@@ -233,7 +339,9 @@ impl App {
         let file = dir.join("profile.json");
         App {
             profile: Profile::load(&file, now),
-            file,
+            writer: Writer::new(file),
+            search: Search::default(),
+            many: false,
             pages: Site::ALL.map(|s| (s, Page::default())).into(),
             front: None,
             peek: None,
@@ -326,7 +434,8 @@ impl App {
 
     fn handle(&mut self, event: Event, now: u64) -> Value {
         match event {
-            Event::Start => {
+            Event::Start { many } => {
+                self.many = many;
                 // Also after the page process died: everything starts again.
                 for s in Site::ALL {
                     let signed = self.page(s).signed;
@@ -335,6 +444,19 @@ impl App {
                 (self.front, self.peek, self.leaving, self.wait, self.trouble) = (None, None, None, None, None);
                 self.back.clear();
                 self.open = false;
+                self.search = Search::default();
+                if many {
+                    let used = |p: &Profile, s| p.accounts.get(&s).cloned().unwrap_or_default();
+                    let names = Site::ALL
+                        .into_iter()
+                        .flat_map(|s| used(&self.profile, s).list.into_iter().filter_map(move |a| store(s, a.id)));
+                    self.cmds.push(Cmd::Stores { names: names.collect() });
+                    for s in Site::ALL {
+                        if self.account(s).is_some() {
+                            self.use_account(s);
+                        }
+                    }
+                }
                 for s in Site::ALL {
                     if self.enabled(s) {
                         self.load(s, s.feed_url().into(), now);
@@ -365,21 +487,24 @@ impl App {
             Event::Page { site, state } => self.on_page(site, *state, now),
             Event::Url { site, url } => {
                 // After sign-in a site opens its home page, not its video feed.
-                if self.pages[&site].signing_in && site.is_home(&url) {
-                    self.page(site).signing_in = false;
-                    self.load(site, site.feed_url().into(), now);
-                    self.open = false;
+                let page = self.page(site);
+                if page.signing_in && site.is_home(&url) {
+                    page.connected.get_or_insert(now + SIGNED_IN / 2);
                 }
             }
             Event::Accounts { signed } => {
                 for (s, on) in signed {
-                    self.page(s).signed = on;
+                    let page = self.page(s);
+                    if on && !page.signed && page.signing_in {
+                        page.connected = Some(now + SIGNED_IN);
+                    }
+                    page.signed = on;
                 }
             }
             Event::Drag { up } => self.on_drag(up),
-            Event::Drop { up, commit } => {
+            Event::Drop { up, commit, felt } => {
                 if commit && self.wait.is_none() {
-                    self.on_swipe(up, now);
+                    self.on_swipe(up, felt, now);
                 }
             }
             Event::Settled => self.on_settled(now),
@@ -401,7 +526,7 @@ impl App {
                     self.notice("You will see less like this.");
                     if self.wait.is_none() {
                         self.peek = self.choose();
-                        self.on_swipe(true, now);
+                        self.on_swipe(true, false, now);
                     }
                 }
             }
@@ -437,10 +562,82 @@ impl App {
                 }
                 self.show_site(site, now);
             }
-            Event::SignIn { site } => {
-                self.load(site, site.login_url().into(), now);
-                self.page(site).signing_in = true;
-                self.show_site(site, now);
+            Event::SignIn { site } => self.sign_in(site, now),
+            Event::AddAccount { site } => {
+                if self.many {
+                    let next = self.profile.accounts.entry(site).or_default().next();
+                    self.page(site).trial = Some(next);
+                    self.use_account(site);
+                } else {
+                    self.page(site).signed = false;
+                    self.cmds.push(Cmd::Forget { site, store: None });
+                }
+                self.sign_in(site, now);
+            }
+            Event::SwitchAccount { site, id } => {
+                let accounts = self.profile.accounts.entry(site).or_default();
+                if accounts.active != id && accounts.list.iter().any(|a| a.id == id) {
+                    accounts.active = id;
+                    let name = accounts.name().to_string();
+                    self.change_account(site, now);
+                    let who = if name.is_empty() { "the other account".into() } else { format!("@{name}") };
+                    self.notice(format!("{} now uses {who}.", site.label()));
+                }
+            }
+            Event::RemoveAccount { site, id } => {
+                let accounts = self.profile.accounts.entry(site).or_default();
+                let active = accounts.active == id;
+                accounts.remove(id);
+                let stays = accounts.active == id;
+                if active && !stays {
+                    self.change_account(site, now);
+                }
+                self.cmds.push(Cmd::Forget { site, store: store(site, id) });
+                if stays {
+                    self.page(site).signed = false;
+                    self.load(site, site.feed_url().into(), now);
+                }
+                self.open = false;
+                self.save(now);
+                self.notice(format!("Signed out of {}.", site.label()));
+            }
+            Event::OpenMe { site } => {
+                let name = self.profile.accounts.get(&site).map_or("", Accounts::name);
+                let url = site.my_url(name);
+                self.visit(site, url, now);
+            }
+            Event::OpenAuthor { site, name } => self.visit(site, site.author_url(name.trim_start_matches('@')), now),
+            Event::Link { site, url } => {
+                let seen = self.front == Some(site) && (self.open || self.in_trouble(now));
+                if let Some(apps) = sign_in_app(&url).filter(|_| seen) {
+                    self.cmds.push(Cmd::OpenApp { url, apps: apps.to_vec() });
+                }
+            }
+            Event::Search { words } => self.on_search(words.trim(), now),
+            Event::Found { site, items } => {
+                if let Some(f) = self.search.sites.get_mut(&site) {
+                    let before = f.items.len();
+                    for mut v in items {
+                        if may_open(&v.url) && !f.items.iter().any(|x| x.url == v.url) {
+                            v.site = Some(site);
+                            f.items.push(v);
+                        }
+                    }
+                    if f.items.len() > before {
+                        f.urls.clear();
+                        self.search.version += 1;
+                    }
+                }
+            }
+            Event::OpenSearch { site } => {
+                if let Some(url) = site.search_urls(&self.search.words, self.pages[&site].signed).into_iter().next() {
+                    self.visit(site, url, now);
+                }
+            }
+            Event::SearchEnd => self.cmds.push(Cmd::SearchEnd),
+            Event::ClearSearches => {
+                self.profile.searches.clear();
+                self.save(now);
             }
             Event::CloseSite => self.on_close_site(now),
             Event::Play { site, url } => {
@@ -485,6 +682,13 @@ impl App {
                 self.save(now);
             }
             Event::SignedOut => {
+                let used: Vec<Site> = Site::ALL.into_iter().filter(|s| self.account(*s).is_some()).collect();
+                self.profile.accounts.clear();
+                for s in used {
+                    self.page(s).trial = None;
+                    self.use_account(s);
+                }
+                self.save(now);
                 for s in Site::ALL {
                     self.page(s).signed = false;
                     if self.enabled(s) {
@@ -508,6 +712,13 @@ impl App {
         let open = self.open;
         let page = self.page(site);
         page.state = state;
+        if page.signed && !page.signing_in && !page.state.me.is_empty() {
+            let me = page.state.me.clone();
+            if self.profile.accounts.entry(site).or_default().rename(&me) {
+                self.dirty = true;
+            }
+        }
+        let page = self.page(site);
         if page.stuck.as_ref().is_some_and(|k| *k != page.state.key) {
             page.stuck = None;
         }
@@ -541,8 +752,12 @@ impl App {
         // Signed out, the sites end their feed after a few videos.
         if !page.signed && !page.warned {
             page.warned = true;
-            self.notice(format!("{0} stops here until you sign in. Connect {0} in your profile.", site.label()));
+            self.warn(site);
         }
+    }
+
+    fn warn(&mut self, site: Site) {
+        self.notice(format!("{0} stops here until you sign in. Connect {0} in your profile.", site.label()));
     }
 
     /// Runs after every event: starts the feed, ends waits, hides idle pages.
@@ -559,6 +774,13 @@ impl App {
             }
         }
         for s in Site::ALL {
+            if self.pages[&s].connected.is_some_and(|t| now >= t) {
+                self.end_sign_in(s, now);
+            }
+        }
+        self.check_search(now);
+        self.choose_early(now);
+        for s in Site::ALL {
             let p = &self.pages[&s];
             let over = p.stuck.is_some() && p.busy.is_none() && now > p.stuck_at + RESTART;
             if over && p.signed && self.enabled(s) && self.front != Some(s) && self.leaving != Some(s) {
@@ -574,7 +796,9 @@ impl App {
                 self.cmds.push(Cmd::Show { site: s, on });
             }
         }
-        if self.dirty && now > self.saved_at + SAVE_EVERY {
+        self.dirty |= self.writer.failed();
+        // Writing down the profile takes time, so not while pages slide.
+        if self.dirty && self.leaving.is_none() && now > self.saved_at + SAVE_EVERY {
             self.save(now);
         }
     }
@@ -586,13 +810,26 @@ impl App {
         let key = &page.state.key;
         let moved = playable(page) && want.as_ref().map_or(key != from, |(k, _)| key == k);
         let late = now > since + MOVE_TIMEOUT / 2;
-        if let Some((_, url)) = want.clone().filter(|w| !moved && now > since + BACK_TIMEOUT && may_open(&w.1)) {
-            // From here any video counts: some sites give the same video a new key.
-            self.wait = Some(Wait { from: String::new(), since: Some(now + LOAD_TIMEOUT / 2), step: -1, want: None });
+        // YouTube has another video before the first one, and its numbers never change.
+        let wrong = f == Site::Shorts && playable(page) && key != from;
+        let back_failed = wrong || now > since + BACK_TIMEOUT;
+        if let Some((want, url)) = want.clone().filter(|w| !moved && back_failed && may_open(&w.1)) {
+            // From here any video counts, because some sites give the same video a new key;
+            // only not the wrong one, which the page still reports until the new address opens.
+            let from = if *key == want { String::new() } else { key.clone() };
+            self.wait = Some(Wait { from, since: Some(now + LOAD_TIMEOUT / 2), step: -1, nudge: None, want: None });
+            self.cmds.push(Cmd::Cover);
             return self.load(f, f.video_url(&url), now);
         }
+        if !moved && let Some(w) = self.wait.as_mut().filter(|w| w.nudge.is_some_and(|t| now >= t)) {
+            w.nudge = None;
+            let step = w.step;
+            return self.eval(f, format!("roll({step})"));
+        }
+        let page = &self.pages[&f];
         if moved && (page.state.loaded || now > since + BACK_TIMEOUT) {
             self.wait = None;
+            self.started = now;
             self.cmds.push(Cmd::Reveal);
         } else if late {
             let up = self.wait.take().is_some_and(|w| w.step > 0);
@@ -604,7 +841,15 @@ impl App {
                         self.eval(f, "active(false)");
                         self.go(other, "cut", now);
                     }
-                    None => self.notice(format!("{} has no next video.", f.label())),
+                    None => {
+                        // The video stays in front, so it is not the last one.
+                        self.back.pop();
+                        if self.pages[&f].signed {
+                            self.notice(format!("{} has no next video.", f.label()));
+                        } else {
+                            self.warn(f);
+                        }
+                    }
                 }
             }
             self.cmds.push(Cmd::Reveal);
@@ -646,22 +891,23 @@ impl App {
             self.peek = self.choose();
         }
         let site = self.peek.filter(|p| up && Some(*p) != self.front);
-        self.cmds.push(Cmd::Peek { site });
+        let inside = if up { site.is_none() } else { self.back.last().is_some_and(|b| Some(b.0) == self.front) };
+        self.cmds.push(Cmd::Peek { site, inside });
     }
 
-    fn on_swipe(&mut self, up: bool, now: u64) {
+    fn on_swipe(&mut self, up: bool, felt: bool, now: u64) {
         let Some(front) = self.front else { return };
         let from = self.pages[&front].state.key.clone();
         if !up {
             let Some((target, key, url)) = self.back.pop() else { return };
             self.peek = None;
             let from = self.pages[&target].state.key.clone();
-            self.wait = Some(Wait { from, since: None, step: -1, want: Some((key, url)) });
+            self.wait = Some(Wait { from, since: None, step: -1, nudge: None, want: Some((key, url)) });
             if target != front {
                 self.eval(front, "active(false)");
                 self.go(target, "wait_down", now);
             } else {
-                self.cmds.push(Cmd::Front { site: target, via: "wait_down" });
+                self.roll_page(front, -1, felt, now);
             }
             return;
         }
@@ -674,12 +920,43 @@ impl App {
         let target = self.peek.take().or_else(|| self.choose()).unwrap_or(front);
         if target == front {
             self.profile.mixer.shown(front);
-            self.wait = Some(Wait { from, since: None, step: 1, want: None });
-            self.cmds.push(Cmd::Front { site: front, via: "wait_up" });
+            self.wait = Some(Wait { from, since: None, step: 1, nudge: None, want: None });
+            self.roll_page(front, 1, felt, now);
         } else {
             self.eval(front, "active(false)");
             self.leaving = Some(front);
             self.go(target, "up", now);
+        }
+    }
+
+    /// The next video is on the same site, so the site itself scrolls to it.
+    fn roll_page(&mut self, site: Site, step: i32, felt: bool, now: u64) {
+        if let Some(w) = &mut self.wait {
+            w.since = Some(now);
+            w.nudge = felt.then_some(now + NUDGE);
+        }
+        self.cmds.push(Cmd::Front { site, via: "roll" });
+        if !felt {
+            self.eval(site, format!("roll({step})"));
+        }
+    }
+
+    /// Chooses the next page before the swipe, so that it is drawn when the finger comes.
+    fn choose_early(&mut self, now: u64) {
+        if self.peek.is_some()
+            || self.wait.is_some()
+            || self.leaving.is_some()
+            || self.open
+            || now < self.started + CHOOSE_AFTER
+        {
+            return;
+        }
+        let Some(front) = self.front else { return };
+        let waits = |s: &Site| *s != front && self.enabled(*s) && self.pages[s].stuck.is_none();
+        let ready = Site::ALL.into_iter().filter(waits).filter(|s| self.ready(*s)).count();
+        let all = Site::ALL.into_iter().filter(waits).count();
+        if ready > 0 && (ready == all || now > self.started + CHOOSE_LATEST) {
+            self.peek = self.choose();
         }
     }
 
@@ -800,6 +1077,122 @@ impl App {
         }
     }
 
+    // ----------------------------------------------------------------- accounts
+
+    /// Cookie store of the account in use; None is the app's own store.
+    fn account(&self, site: Site) -> Option<String> {
+        let id = self.pages[&site].trial.or(self.profile.accounts.get(&site).map(|a| a.active));
+        id.and_then(|id| store(site, id))
+    }
+
+    /// Opens the site's page again with the cookies of the current account.
+    fn use_account(&mut self, site: Site) {
+        let store = self.account(site);
+        self.cmds.push(Cmd::Account { site, store });
+        let page = self.page(site);
+        (page.signed, page.warned) = (false, false);
+        page.state = PageState::default();
+    }
+
+    fn change_account(&mut self, site: Site, now: u64) {
+        self.page(site).trial = None;
+        self.use_account(site);
+        self.load(site, site.feed_url().into(), now);
+        self.open = false;
+        self.save(now);
+    }
+
+    fn sign_in(&mut self, site: Site, now: u64) {
+        self.visit(site, site.login_url().into(), now);
+        let page = self.page(site);
+        page.signing_in = true;
+        page.connected = None;
+    }
+
+    /// Back to the feed, with the new account when the sign-in worked.
+    fn end_sign_in(&mut self, site: Site, now: u64) {
+        let page = self.page(site);
+        (page.signing_in, page.connected, page.warned) = (false, None, false);
+        let signed = page.signed;
+        if let Some(id) = page.trial.take() {
+            if signed {
+                self.profile.accounts.entry(site).or_default().add(id);
+            } else {
+                self.use_account(site);
+            }
+        }
+        if signed {
+            self.save(now);
+            self.notice(format!("{} is connected.", site.label()));
+        }
+        self.load(site, site.feed_url().into(), now);
+        if self.front == Some(site) {
+            self.open = false;
+        }
+    }
+
+    // ------------------------------------------------------------------- search
+
+    fn on_search(&mut self, words: &str, now: u64) {
+        self.search =
+            Search { version: self.search.version + 1, words: words.chars().take(80).collect(), ..Search::default() };
+        self.cmds.push(Cmd::SearchEnd);
+        if words.is_empty() {
+            return;
+        }
+        let words = self.search.words.clone();
+        self.profile.searched(&words);
+        self.dirty = true;
+        for site in Site::ALL {
+            let urls = site.search_urls(&words, self.pages[&site].signed);
+            self.cmds.push(Cmd::Search { site, url: urls[0].clone() });
+            self.search.sites.insert(site, Found { items: vec![], urls, since: now });
+        }
+    }
+
+    /// A search page that stays empty gets the next address, then counts as done.
+    fn check_search(&mut self, now: u64) {
+        for (site, f) in &mut self.search.sites {
+            if !f.urls.is_empty() && now > f.since + SEARCH_TIMEOUT {
+                f.urls.remove(0);
+                f.since = now;
+                self.search.version += 1;
+                if let Some(url) = f.urls.first() {
+                    self.cmds.push(Cmd::Search { site: *site, url: url.clone() });
+                }
+            }
+        }
+    }
+
+    fn search_view(&self) -> Value {
+        let on: Vec<Site> = Site::ALL.into_iter().filter(|s| self.enabled(*s)).collect();
+        let share = self.profile.mixer.shares(&on);
+        let mut order = Site::ALL.to_vec();
+        order.sort_by(|a, b| share.get(b).unwrap_or(&0.0).total_cmp(share.get(a).unwrap_or(&0.0)));
+        // The sites take turns, the user's favourite site first.
+        let found = |s: &Site| self.search.sites.get(s).map_or(&[][..], |f| &f.items);
+        let longest = order.iter().map(|s| found(s).len()).max().unwrap_or(0);
+        let items: Vec<&Video> = (0..longest).flat_map(|i| order.iter().filter_map(move |s| found(s).get(i))).collect();
+        let state = |busy: bool| -> Vec<Site> {
+            let empty = self.search.sites.iter().filter(|(_, f)| f.items.is_empty() && f.urls.is_empty() != busy);
+            empty.map(|(s, _)| *s).collect()
+        };
+        let name = self.search.words.trim_start_matches('@');
+        let is_name = name.len() > 1 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b));
+        json!({
+            "words": self.search.words, "items": items, "busy": state(true), "none": state(false),
+            "name": if is_name { name } else { "" },
+            "recent": self.profile.searches, "tags": self.profile.mixer.favourites(8),
+        })
+    }
+
+    /// Opens an address on the site's own page, with the site's own controls.
+    fn visit(&mut self, site: Site, url: String, now: u64) {
+        self.profile.mixer.boost.entry(site).and_modify(|b| *b = if *b == 0.0 { 1.0 } else { *b });
+        self.load(site, url, now);
+        self.show_site(site, now);
+    }
+
     fn show_site(&mut self, site: Site, now: u64) {
         if self.front != Some(site) {
             self.go(site, "cut", now);
@@ -812,7 +1205,12 @@ impl App {
         self.open = false;
         let Some(f) = self.front else { return };
         self.eval(f, "clean(true)");
+        if self.pages[&f].trial.is_some() {
+            // The user gave up; the account from before returns.
+            return self.end_sign_in(f, now);
+        }
         self.page(f).signing_in = false;
+        self.page(f).connected = None;
         let p = &self.pages[&f];
         if p.state.feed && !p.state.blocked {
             return;
@@ -833,7 +1231,8 @@ impl App {
 
     fn save(&mut self, now: u64) {
         self.saved_at = now;
-        self.dirty = self.profile.store(&self.file).is_err();
+        self.dirty = false;
+        self.writer.save(&self.profile);
     }
 
     // -------------------------------------------------------------- screen state
@@ -861,7 +1260,7 @@ impl App {
         let base = json!({
             "ready": self.profile.ready, "theme": self.profile.theme, "muted": self.profile.muted,
             "sites": sites, "name": self.profile.name, "color": self.profile.color,
-            "back": !self.back.is_empty(),
+            "back": !self.back.is_empty(), "search": self.search.version,
         });
         let Some(f) = self.front else {
             let slow = now > self.started + LOAD_TIMEOUT && !sites.values().any(|s| *s == "loading");
@@ -878,7 +1277,7 @@ impl App {
         merge(
             base,
             json!({
-                "mode": mode, "site": f, "label": f.label(),
+                "mode": mode, "site": f, "label": f.label(), "signed": self.pages[&f].signed,
                 "author": v.author, "title": if v.name.is_empty() { &v.author } else { &v.name },
                 "avatar": v.avatar, "caption": v.caption, "badge": v.label, "ad": v.ad,
                 "likes": v.likes, "comments": v.comments,
@@ -896,6 +1295,7 @@ impl App {
             "liked" => json!(p.liked),
             "saved" => json!(p.saved),
             "history" => json!(p.history),
+            "search" => self.search_view(),
             _ => {
                 let on: Vec<Site> = Site::ALL.into_iter().filter(|s| self.enabled(*s)).collect();
                 let share = p.mixer.shares(&on);
@@ -903,7 +1303,9 @@ impl App {
                     .iter()
                     .map(|s| {
                         let st = p.stats.get(s).cloned().unwrap_or_default();
+                        let accounts = p.accounts.get(s).cloned().unwrap_or_default();
                         json!({
+                            "accounts": accounts.list, "active": accounts.active, "me": accounts.name(),
                             "site": s, "label": s.label(), "status": self.status(*s),
                             "signed": self.pages[s].signed, "boost": p.mixer.boost[s],
                             "share": share.get(s).copied().unwrap_or(0.0),
@@ -925,6 +1327,10 @@ impl App {
             }
         }
     }
+}
+
+fn store(site: Site, id: u32) -> Option<String> {
+    (id > 0).then(|| format!("{}-{id}", site.name()))
 }
 
 fn playable(p: &Page) -> bool {
@@ -991,7 +1397,7 @@ mod tests {
                 match (c["c"].as_str().unwrap(), site) {
                     ("eval", Some(s)) => {
                         let js = c["js"].as_str().unwrap();
-                        if let Some(n) = js.strip_prefix("move(")
+                        if let Some(n) = js.strip_prefix("move(").or_else(|| js.strip_prefix("roll("))
                             && !self.dead.contains(&s)
                         {
                             *self.video.get_mut(&s).unwrap() += n.trim_end_matches(')').parse::<i32>().unwrap();
@@ -1051,8 +1457,10 @@ mod tests {
             let front = serde_json::from_value::<Site>(ui["site"].clone()).unwrap();
             for s in Site::ALL {
                 assert_eq!(p.active.get(&s).copied().unwrap_or(false), s == front);
-                assert_eq!(p.shown[&s], s == front, "idle pages are not drawn");
+                assert!(p.shown[&s] || s != front);
             }
+            let drawn = p.shown.values().filter(|on| **on).count();
+            assert!(drawn <= 2, "only the page of the next swipe waits drawn");
         }
         // Every video was seen once: the pages moved exactly as often as the user.
         assert_eq!(p.video.values().sum::<i32>(), 3 + 60);
@@ -1099,6 +1507,23 @@ mod tests {
         p.video.insert(Site::Tiktok, 9);
         p.run(1);
         assert_eq!(p.app.status(Site::Tiktok), "ready");
+    }
+
+    #[test]
+    fn a_swipe_without_a_next_video_is_not_remembered() {
+        let mut p = Phone::new("no-next");
+        for s in [Site::Reels, Site::Shorts] {
+            p.send(json!({"t": "boost", "site": s, "value": 0.0}));
+        }
+        p.send(json!({"t": "start"}));
+        let first = p.run(3)["ui"]["key"].clone();
+        p.swipe(true);
+        p.dead.push(Site::Tiktok);
+        for _ in 0..3 {
+            p.swipe(true);
+        }
+        p.dead.clear();
+        assert_eq!(p.swipe(false)["ui"]["key"], first);
     }
 
     #[test]
@@ -1195,7 +1620,7 @@ mod tests {
         p.shown.clear();
         assert_eq!(p.send(json!({"t": "start"}))["ui"]["mode"], "loading");
         assert_eq!(p.run(3)["ui"]["mode"], "feed");
-        assert_eq!(p.shown.values().filter(|on| **on).count(), 1);
+        assert!(p.shown.values().filter(|on| **on).count() <= 2);
     }
 
     #[test]
@@ -1208,5 +1633,112 @@ mod tests {
         }
         assert_eq!(Site::ALL.iter().filter(|s| p.app.enabled(**s)).count(), 1);
         assert_eq!(p.run(3)["ui"]["mode"], "feed");
+    }
+
+    fn cmds(out: &Value, name: &str) -> Vec<Value> {
+        out["cmds"].as_array().unwrap().iter().filter(|c| c["c"] == name).cloned().collect()
+    }
+
+    fn signed(p: &mut Phone, reels: bool) -> Value {
+        p.send(json!({"t": "accounts", "signed": {"tiktok": false, "reels": reels, "shorts": false}}))
+    }
+
+    #[test]
+    fn a_finished_sign_in_returns_to_the_feed() {
+        let mut p = Phone::new("signin");
+        p.send(json!({"t": "start", "many": true}));
+        p.run(3);
+        assert_eq!(p.send(json!({"t": "sign_in", "site": "reels"}))["ui"]["mode"], "site");
+        signed(&mut p, true);
+        assert_eq!(p.run(1)["ui"]["mode"], "site", "the site stores its session first");
+        assert_eq!(p.run(5)["ui"]["mode"], "feed");
+    }
+
+    #[test]
+    fn keeps_several_accounts_per_site() {
+        let mut p = Phone::new("accounts");
+        p.send(json!({"t": "start", "many": true}));
+        p.run(3);
+        signed(&mut p, true);
+        let out = p.send(json!({"t": "add_account", "site": "reels"}));
+        assert_eq!(cmds(&out, "account")[0]["store"], "reels-1");
+        // Giving up brings the first account back.
+        let out = p.send(json!({"t": "close_site"}));
+        assert_eq!(cmds(&out, "account")[0]["store"], Value::Null);
+        assert_eq!(p.app.profile.accounts[&Site::Reels].list.len(), 1);
+
+        p.send(json!({"t": "add_account", "site": "reels"}));
+        signed(&mut p, true);
+        p.run(5);
+        let mut state = json!({"key": "k", "feed": true, "loaded": true, "me": "second"});
+        p.send(json!({"t": "page", "site": "reels", "state": state}));
+        let a = p.app.profile.accounts[&Site::Reels].clone();
+        assert_eq!((a.list.len(), a.active, a.name()), (2, 1, "second"));
+
+        let out = p.send(json!({"t": "switch_account", "site": "reels", "id": 0}));
+        assert_eq!(cmds(&out, "account")[0]["store"], Value::Null);
+        signed(&mut p, true);
+        state["me"] = json!("first");
+        p.send(json!({"t": "page", "site": "reels", "state": state}));
+        assert_eq!(p.app.profile.accounts[&Site::Reels].name(), "first");
+
+        let out = p.send(json!({"t": "remove_account", "site": "reels", "id": 0}));
+        assert_eq!(cmds(&out, "account")[0]["store"], "reels-1");
+        assert_eq!(cmds(&out, "forget")[0]["store"], Value::Null);
+        let out = p.send(json!({"t": "start", "many": true}));
+        assert_eq!(cmds(&out, "stores")[0]["names"], json!(["reels-1"]));
+        assert_eq!(cmds(&out, "account")[0]["store"], "reels-1");
+    }
+
+    #[test]
+    fn hands_the_sign_in_link_to_the_app_only_when_the_user_sees_the_page() {
+        let mut p = Phone::new("link");
+        p.send(json!({"t": "start"}));
+        p.run(3);
+        let link = json!({"t": "link", "site": "tiktok", "url": "tiktok://webview?url=login"});
+        assert!(cmds(&p.send(link.clone()), "open_app").is_empty());
+        p.send(json!({"t": "sign_in", "site": "tiktok"}));
+        assert_eq!(cmds(&p.send(link), "open_app").len(), 1);
+    }
+
+    #[test]
+    fn search_mixes_the_sites_and_tries_the_next_address() {
+        let mut p = Phone::new("search");
+        p.send(json!({"t": "start"}));
+        signed(&mut p, true);
+        let out = p.send(json!({"t": "search", "words": " komik kedi "}));
+        assert_eq!(cmds(&out, "search").len(), 3);
+        for site in ["tiktok", "shorts"] {
+            let items: Vec<Value> = (0..3).map(|i| json!({"url": format!("https://{site}/{i}")})).collect();
+            p.send(json!({"t": "found", "site": site, "items": items}));
+            p.send(json!({"t": "found", "site": site, "items": items}));
+        }
+        let view = |p: &mut Phone| p.send(json!({"t": "view", "what": "search"}))["view"].clone();
+        let v = view(&mut p);
+        assert_eq!((v["items"].as_array().unwrap().len(), &v["busy"]), (6, &json!(["reels"])));
+        assert_ne!(v["items"][0]["site"], v["items"][1]["site"]);
+        p.now += SEARCH_TIMEOUT + 1;
+        let out = p.send(json!({"t": "tick"}));
+        assert!(cmds(&out, "search")[0]["url"].as_str().unwrap().contains("/popular/"));
+        p.now += SEARCH_TIMEOUT + 1;
+        p.send(json!({"t": "tick"}));
+        let v = view(&mut p);
+        assert_eq!((&v["none"], &v["recent"]), (&json!(["reels"]), &json!(["komik kedi"])));
+    }
+
+    #[test]
+    fn a_site_that_ignores_the_finger_gets_a_push() {
+        let mut p = Phone::new("felt");
+        p.send(json!({"t": "boost", "site": "tiktok", "value": 0.0}));
+        p.send(json!({"t": "boost", "site": "reels", "value": 0.0}));
+        p.send(json!({"t": "start"}));
+        p.run(3);
+        let out = p.send(json!({"t": "drag", "up": true}));
+        assert_eq!(cmds(&out, "peek")[0]["inside"], true);
+        p.send(json!({"t": "drop", "up": true, "commit": true, "felt": true}));
+        assert_eq!(p.video[&Site::Shorts], 1, "the site moves by itself");
+        p.send(json!({"t": "settled"}));
+        assert_eq!(p.run(4)["ui"]["mode"], "feed");
+        assert_eq!(p.video[&Site::Shorts], 2);
     }
 }

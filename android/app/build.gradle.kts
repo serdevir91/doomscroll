@@ -17,8 +17,8 @@ android {
         minSdk = 26
         targetSdk = 36
         // 0.1.0 used codes up to 4001 (one per ABI).
-        versionCode = 5000
-        versionName = "0.2.0"
+        versionCode = 5100
+        versionName = "0.3.0"
         // Updater test only: -PtestVersionCode=4999 -PtestVersionName=0.0.1 builds an "old" app.
         (findProperty("testVersionCode") as String?)?.let { versionCode = it.toInt() }
         (findProperty("testVersionName") as String?)?.let { versionName = it }
@@ -59,4 +59,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    implementation("androidx.webkit:webkit:1.18.0")
 }

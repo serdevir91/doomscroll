@@ -37,9 +37,12 @@ class MainActivity : Activity(), Host {
     private lateinit var nav: LinearLayout
     private lateinit var siteBar: LinearLayout
     private lateinit var empty: LinearLayout
+    private lateinit var emptyText: TextView
+    private lateinit var emptyButton: TextView
     private lateinit var notice: Notice
     private lateinit var updater: Updater
     private lateinit var siteName: TextView
+    private lateinit var siteAccounts: View
     private lateinit var me: Initial
 
     private var ui = JSONObject()
@@ -49,6 +52,7 @@ class MainActivity : Activity(), Host {
     private var bottom = 0
     private var resumed = false
     private var drawnSites = ""
+    private var drawnSearch = 0L
     private var touching = false
 
     override fun onCreate(saved: Bundle?) {
@@ -67,28 +71,31 @@ class MainActivity : Activity(), Host {
         ui = reply(ev("tick"))
         Palette.apply(this, ui.optString("theme"))
         build()
-        send(ev("start"))
+        send(start())
         if (!ui.optBoolean("ready")) go("welcome")
         updater.check(false)
     }
 
+    private fun start() = ev("start").put("many", MANY_ACCOUNTS)
+
     private fun build() {
         pages = Pages(this, script, { send(it) }) {
             // The page process died; start it again.
-            handler.post { pages.destroy(); mode = ""; build(); send(ev("start")); go(at) }
+            handler.post { pages.destroy(); mode = ""; build(); send(start()); go(at) }
         }
         feed = Feed(this, pages, { send(it) }, ::more)
         screen = FrameLayout(this).apply { visibility = View.GONE; isClickable = true }
         nav = LinearLayout(this)
         siteName = label("", 15.5f, Color.WHITE, true)
         me = Initial(this)
-        siteBar = row(siteName.fill(), pill("Back to feed", true) { send(ev("close_site")) }, gap = 12).apply {
+        siteAccounts = pill("Accounts", false) { accounts(this, this, ui.optString("site")) }.apply { setTextColor(Color.WHITE) }
+        siteBar = row(siteName.fill(), siteAccounts, pill("Back to feed", true) { send(ev("close_site")) }, gap = 8).apply {
             setBackgroundColor(Color.BLACK); setPadding(dp(16), 0, dp(8), 0); visibility = View.GONE
         }
+        emptyText = label("", 15f, 0xFFB0B0BA.toInt())
+        emptyButton = pill("Connect a site", true) { asking()?.let { send(ev("open_site").put("site", it)) } ?: go("profile") }
         empty = column(
-            label("Nothing to play yet", 20f, Color.WHITE, true),
-            label("Check your connection, or connect a site so it can show your feed.", 15f, 0xFFB0B0BA.toInt()),
-            pill("Connect a site", true) { go("profile") }, pill("Try again", false) { send(ev("signed_out")) }, gap = 14,
+            label("Nothing to play yet", 20f, Color.WHITE, true), emptyText, emptyButton, pill("Try again", false) { send(ev("signed_out")) }, gap = 14,
         ).apply { pad(32, 0); visibility = View.GONE }
         notice = Notice(this)
         // The window itself is black; another black layer would only cost drawing time.
@@ -106,6 +113,9 @@ class MainActivity : Activity(), Host {
         drawNav()
         root.requestApplyInsets()
     }
+
+    /** A site that waits for the user's answer. */
+    private fun asking() = ui.optJSONObject("sites")?.let { s -> NAMES.keys.firstOrNull { s.optString(it) == "ask" } }
 
     private fun insets(i: WindowInsets) {
         if (Build.VERSION.SDK_INT >= 30) {
@@ -153,18 +163,36 @@ class MainActivity : Activity(), Host {
             "load" -> pages.load(site, c.getString("url"))
             "eval" -> pages.eval(site, c.getString("js"))
             "show" -> pages.show(site, c.getBoolean("on"))
-            "peek" -> pages.peek(if (c.isNull("site")) null else site)
+            "peek" -> pages.peek(if (c.isNull("site")) null else site, c.getBoolean("inside"))
             "front" -> {
                 if (c.getString("via") != "cut") feed.leave()
                 // Later, because the core is still busy with this event.
                 pages.front(site, c.getString("via")) { handler.post { send(ev("settled")) } }
             }
             "reveal" -> pages.reveal()
+            "cover" -> pages.cover()
+            "account" -> pages.account(site, store(c))
+            "forget" -> pages.forget(site, store(c))
+            "stores" -> pages.clean(c.getJSONArray("names"))
+            "open_app" -> openApp(c.getString("url"), c.getJSONArray("apps"))
+            "search" -> pages.search(site, c.getString("url"))
+            "search_end" -> pages.endSearch()
             "keep" -> Images.keep(this, c.getString("url"))
             "notice" -> notice.show(c.getString("text"))
             "share" -> startActivity(Intent.createChooser(
                 Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, c.getString("text")), null))
         }
+    }
+
+    private fun store(c: JSONObject) = if (c.isNull("store")) null else c.getString("store")
+
+    /** Hands the sign-in link to the site's own app; the page waits for its answer. */
+    private fun openApp(url: String, apps: JSONArray) {
+        for (i in 0 until apps.length()) {
+            val open = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(apps.getString(i))
+            if (runCatching { startActivity(open) }.isSuccess) return
+        }
+        notice.show("The TikTok app is not on this phone. Use another way to sign in.")
     }
 
     private fun render() {
@@ -173,15 +201,25 @@ class MainActivity : Activity(), Host {
         feed.render(ui)
         val sites = ui.optJSONObject("sites").toString()
         if (sites != drawnSites && at in listOf("profile", "connect") && !touching) redraw()
+        val found = ui.optLong("search")
+        if (found != drawnSearch && at == "search") { drawnSearch = found; (screen.getChildAt(0) as? SearchScreen)?.update() }
+        siteAccounts.visibility = if (ui.optBoolean("signed")) View.VISIBLE else View.GONE
+        if (m == "empty") {
+            val s = asking()
+            emptyText.text = if (s == null) "Check your connection, or connect a site so it can show your feed."
+                else "${NAMES[s]} asks you something first, for example about cookies."
+            emptyButton.text = if (s == null) "Connect a site" else "Answer ${NAMES[s]}"
+        }
         if (m == mode) return
         val was = mode
         mode = m
         val site = m == "site"
+        pages.siteOpen = site
         siteName.text = ui.optString("label")
         siteBar.visibility = if (site) View.VISIBLE else View.GONE
         feed.visibility = if (site) View.GONE else View.VISIBLE
         empty.visibility = if (m == "empty") View.VISIBLE else View.GONE
-        if (site) hideKeyboard()
+        if (site) hideKeyboard() else if (was == "site") pages.flush()
         // After a visit to a site the user returns to the screen they came from.
         cover()
         if (was == "site" && at != "feed") go(at)
@@ -203,6 +241,8 @@ class MainActivity : Activity(), Host {
         val before = at
         at = to
         hideKeyboard()
+        // The results stay; only the pages behind them close.
+        if (before == "search" && to != "search") send(ev("search_end"))
         Palette.apply(this, ui.optString("theme"))
         drawnSites = ui.optJSONObject("sites").toString()
         this.screen.removeAllViews()
@@ -211,6 +251,7 @@ class MainActivity : Activity(), Host {
             this.screen.addView(when {
                 to == "welcome" -> editScreen(this, this, true)
                 to == "connect" -> connectScreen(this, this)
+                to == "search" -> SearchScreen(this, this) { pages.more() }
                 to == "edit" -> editScreen(this, this, false)
                 to.startsWith("library:") -> libraryScreen(this, this, to.substringAfter(':'))
                 else -> profileScreen(this, this)
@@ -248,19 +289,22 @@ class MainActivity : Activity(), Host {
         val on = if (black) Color.WHITE else Palette.text
         val off = if (black) 0xFF9A9AA5.toInt() else Palette.soft
         fun tab(name: String, to: String, icon: View, here: Boolean) {
-            val v = column(icon, label(name, 11f, if (here) on else off, here).apply { gravity = Gravity.CENTER }, gap = 3).apply {
+            val v = row(icon).apply {
                 gravity = Gravity.CENTER
                 isSelected = here
                 button(name, radius = 12) { if (here && to == "feed") Unit else go(to) }
             }
             nav.addView(v, LinearLayout.LayoutParams(0, dp(BAR), 1f))
         }
-        val library = at.startsWith("library")
-        tab("Feed", "feed", icon(if (black) R.drawable.ic_feed_on else R.drawable.ic_feed, 24, if (black) on else off), black)
-        tab("Library", "library:liked", icon(if (library) R.drawable.ic_library_on else R.drawable.ic_library, 24, if (library) on else off), library)
+        fun tab(name: String, to: String, plain: Int, filled: Int, here: Boolean) =
+            tab(name, to, icon(if (here) filled else plain, 27, if (here) on else off), here)
+        tab("Feed", "feed", R.drawable.ic_home, R.drawable.ic_home_on, black)
+        tab("Search", "search", R.drawable.ic_search, R.drawable.ic_search_on, at == "search")
+        tab("Library", "library:liked", R.drawable.ic_library, R.drawable.ic_library_on, at.startsWith("library"))
         me.set(ui.optString("name"), ui.optInt("color"))
+        me.ring(if (at == "profile") on else 0)
         (me.parent as? LinearLayout)?.removeView(me)
-        tab("Profile", "profile", me.size(24, 24), at == "profile")
+        tab("Profile", "profile", me.size(28, 28), at == "profile")
         lightBars(!black && !Palette.dark && mode != "site")
     }
 
@@ -306,7 +350,7 @@ class MainActivity : Activity(), Host {
     private val loop = object : Runnable {
         override fun run() {
             pages.poll(SystemClock.uptimeMillis())
-            send(ev("tick"))
+            if (!pages.sliding && !pages.dragging) send(ev("tick"))
             handler.postDelayed(this, 250)
         }
     }
@@ -322,8 +366,7 @@ class MainActivity : Activity(), Host {
 
     override fun onPause() {
         super.onPause()
-        // Otherwise a sign-in can be lost when the app is closed soon after it.
-        android.webkit.CookieManager.getInstance().flush()
+        pages.flush()
         resumed = false
         handler.removeCallbacks(loop)
         playing()
@@ -342,6 +385,7 @@ class MainActivity : Activity(), Host {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         when {
+            pages.popupBack() -> Unit
             mode == "site" -> pages.page()?.let { if (it.canGoBack() && !ui.optString("key").isNotEmpty()) it.goBack() else send(ev("close_site")) }
             at == "connect" && !ui.optBoolean("ready") -> go("welcome")
             at == "edit" -> go("profile")

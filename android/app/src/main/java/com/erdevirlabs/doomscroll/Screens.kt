@@ -12,10 +12,12 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.AbsListView
 import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridView
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,6 +28,8 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+val NAMES = linkedMapOf("tiktok" to "TikTok", "reels" to "Instagram", "shorts" to "YouTube")
 
 /** What the screens need from the activity. */
 interface Host {
@@ -134,7 +138,8 @@ private fun siteRow(act: Activity, host: Host, s: JSONObject): View = with(act) 
     }
     fill(s)
     val needs = s.getString("status") in listOf("ask", "stuck")
-    val connect = if (s.getBoolean("signed") && !needs) pill("Open", false) { host.send(ev("open_site").put("site", site)) }
+    val several = s.getJSONArray("accounts").length() > 1
+    val connect = if ((s.getBoolean("signed") && !needs) || several) pill("Accounts", false) { accounts(act, host, site) }
     else if (needs && s.getString("status") == "ask") pill("Answer", true) { host.send(ev("open_site").put("site", site)) }
     else pill("Connect", needs) { host.send(ev("sign_in").put("site", site)) }
     val slider = SeekBar(this).apply {
@@ -169,7 +174,30 @@ private fun siteNote(o: JSONObject) = when (o.getString("status")) {
     "ask" -> "Waits for your answer"
     "stuck" -> if (o.getBoolean("signed")) "Stopped. Open it once." else "Needs you to connect"
     "loading" -> "Loading"
-    else -> if (o.getBoolean("signed")) "Connected  ·  ${o.getLong("videos")} videos" else "Plays without your account"
+    else -> if (o.getBoolean("signed")) o.getString("me").let { if (it.isEmpty()) "Connected" else "@$it" } + "  ·  ${o.getLong("videos")} videos"
+        else "Plays without your account"
+}
+
+/** The accounts of one site: change between them, add one, sign out. */
+fun accounts(act: Activity, host: Host, site: String) = with(act) {
+    val s = (host.view("profile") as JSONObject).getJSONArray("sites").objects().first { it.getString("site") == site }
+    val label = s.getString("label")
+    val active = s.getInt("active")
+    val list = s.getJSONArray("accounts").objects()
+    fun name(i: Int, o: JSONObject) = o.getString("name").let { if (it.isEmpty()) "$label account ${i + 1}" else "@$it" }
+    val mine = list.indexOfFirst { it.getInt("id") == active }.coerceAtLeast(0)
+    menu(act, list.mapIndexed { i, o ->
+        val id = o.getInt("id")
+        val out = id == active && !s.getBoolean("signed")
+        Choice(if (out) R.drawable.ic_sign_out else if (id == active) R.drawable.ic_check else R.drawable.ic_person, name(i, o) + if (out) "  ·  sign in again" else "") {
+            if (id != active) host.send(ev("switch_account").put("site", site).put("id", id))
+            else if (out) host.send(ev("sign_in").put("site", site))
+        }
+    } + listOfNotNull(
+        Choice(R.drawable.ic_add, if (MANY_ACCOUNTS) "Add another account" else "Sign in with another account") { host.send(ev("add_account").put("site", site)) },
+        if (!s.getBoolean("signed")) null else Choice(R.drawable.ic_open, "Open my $label page") { host.send(ev("open_me").put("site", site)) },
+        Choice(R.drawable.ic_sign_out, "Sign out ${name(mine, list[mine])}") { host.send(ev("remove_account").put("site", site).put("id", active)) },
+    ))
 }
 
 /** Watch time of the last seven days. */
@@ -258,8 +286,159 @@ private class Tile(act: Activity) : FrameLayout(act) {
         caption.text = v.optString("caption")
         author.text = v.optString("author").let { if (it.isEmpty()) "" else "@$it" }
         dot.background = round(Palette.site(v.optString("site")), dp(4).toFloat())
-        contentDescription = "Video by ${v.optString("author")}: ${v.optString("caption")}"
+        contentDescription = "Video${if (author.text.isEmpty()) "" else " by ${author.text}"}: ${v.optString("caption")}"
         Images.show(image, v.optString("poster"), dp(130))
+    }
+}
+
+// -------------------------------------------------------------------- search
+
+/** One search on all three sites, with the results in one grid. */
+@android.annotation.SuppressLint("ViewConstructor")
+class SearchScreen(private val act: Activity, private val host: Host, private val more: () -> Unit) : LinearLayout(act) {
+    private val field = EditText(act)
+    private val clear = act.icon(R.drawable.ic_close, 20, Palette.soft)
+    private val tabs = act.row(gap = 0)
+    private val note = act.row(gap = 0)
+    private val body = FrameLayout(act)
+    private val list = mutableListOf<JSONObject>()
+    private var only = ""
+    private var shownFor = ""
+    private var view = JSONObject()
+    private val grid = GridView(act).apply {
+        numColumns = 3
+        horizontalSpacing = dp(3); verticalSpacing = dp(3)
+        isVerticalScrollBarEnabled = false
+        selector = android.graphics.drawable.ColorDrawable(0x33FFFFFF)
+    }
+    private val adapter = object : BaseAdapter() {
+        override fun getCount() = list.size
+        override fun getItem(i: Int) = list[i]
+        override fun getItemId(i: Int) = i.toLong()
+        override fun getView(i: Int, old: View?, parent: ViewGroup): View = (old as? Tile ?: Tile(act)).apply { bind(list[i]) }
+    }
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(Palette.bg)
+        field.apply {
+            hint = "Search TikTok, Instagram and YouTube"
+            setTextColor(Palette.text); setHintTextColor(Palette.soft)
+            textSize = 16f
+            background = null
+            setSingleLine()
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            inputType = InputType.TYPE_CLASS_TEXT
+            filters = arrayOf(InputFilter.LengthFilter(80))
+            pad(0, 12)
+            setOnEditorActionListener { _, _, _ -> search(text.toString()); true }
+        }
+        clear.pad(12, 12).size(44, 44).button("Clear", radius = 22) { search(""); field.requestFocus(); keyboard(true) }
+        val box = act.row(act.icon(R.drawable.ic_search, 22, Palette.soft), field.fill(), clear, gap = 10).apply {
+            setPadding(dp(14), 0, 0, 0)
+            background = round(Palette.card, dp(12).toFloat())
+        }
+        addView(box, LayoutParams(MATCH, WRAP).apply { setMargins(dp(14), dp(10), dp(14), dp(10)) })
+        addView(HorizontalScrollView(act).apply { isHorizontalScrollBarEnabled = false; addView(tabs) }, LayoutParams(MATCH, WRAP))
+        addView(HorizontalScrollView(act).apply { isHorizontalScrollBarEnabled = false; addView(note) }, LayoutParams(MATCH, WRAP))
+        addView(body, LayoutParams(MATCH, 0, 1f))
+        grid.adapter = adapter
+        grid.setOnItemClickListener { _, _, i, _ ->
+            host.send(ev("play").put("site", list[i].getString("site")).put("url", list[i].getString("url"))); host.go("feed")
+        }
+        grid.setOnScrollListener(object : AbsListView.OnScrollListener {
+            private var asked = 0
+            override fun onScrollStateChanged(v: AbsListView, state: Int) {}
+            override fun onScroll(v: AbsListView, first: Int, seen: Int, total: Int) {
+                if (total < asked) asked = 0
+                if (total > seen && first + seen >= total - 6 && total != asked) { asked = total; more() }
+            }
+        })
+        update()
+    }
+
+    private fun keyboard(on: Boolean) {
+        val m = act.getSystemService(Activity.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        if (on) m.showSoftInput(field, 0) else m.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    private fun search(words: String) {
+        only = ""
+        field.setText(words)
+        if (words.isNotBlank()) { keyboard(false); field.clearFocus() }
+        host.send(ev("search").put("words", words))
+        update()
+    }
+
+    /** Draws the results that came in so far. */
+    fun update() {
+        view = host.view("search") as JSONObject
+        val words = view.getString("words")
+        if (!field.hasFocus()) field.setText(words)
+        clear.visibility = if (words.isEmpty()) GONE else VISIBLE
+        val all = view.getJSONArray("items").objects()
+        val busy = view.getJSONArray("busy").let { a -> (0 until a.length()).map { a.getString(it) } }
+        val none = view.getJSONArray("none").let { a -> (0 until a.length()).map { a.getString(it) } }
+
+        tabs.removeAllViews()
+        note.removeAllViews()
+        if (words.isNotEmpty()) {
+            tabs.setPadding(dp(14), 0, dp(6), dp(10))
+            for ((site, name) in listOf("" to "All") + NAMES.toList()) {
+                val n = if (site.isEmpty()) all.size else all.count { it.getString("site") == site }
+                val sign = if (site.isNotEmpty() && site in busy) "…" else "$n"
+                tabs.addView(act.pill("$name  $sign", site == only) { only = site; update() }, LayoutParams(WRAP, WRAP).apply { marginEnd = dp(8) })
+            }
+            // A page of its own for a name, and for a site that gave no list.
+            val name = view.getString("name")
+            fun open(text: String, action: () -> Unit) =
+                note.addView(act.pill(text, false, action), LayoutParams(WRAP, WRAP).apply { marginEnd = dp(8) })
+            if (name.isNotEmpty()) for ((site, label) in NAMES) if (only.isEmpty() || only == site)
+                open("@$name on $label") { host.send(ev("open_author").put("site", site).put("name", name)) }
+            for (site in none) if (only.isEmpty() || only == site)
+                open("Search on ${NAMES[site]}") { host.send(ev("open_search").put("site", site)) }
+        }
+        note.setPadding(dp(14), 0, dp(6), if (note.childCount > 0) dp(10) else 0)
+
+        val now = all.filter { only.isEmpty() || it.getString("site") == only }
+        // Late results come in below the videos on screen, so nothing moves under the finger.
+        val key = "$words/$only"
+        val fixed = if (key == shownFor && grid.parent != null) list.take(grid.lastVisiblePosition + 1) else listOf()
+        val urls = fixed.map { it.getString("url") }.toSet()
+        val next = fixed + now.filter { it.getString("url") !in urls }
+        if (key != shownFor || next.size != list.size) { list.clear(); list += next; adapter.notifyDataSetChanged() }
+        shownFor = key
+        val content = when {
+            words.isEmpty() -> start()
+            list.isNotEmpty() -> grid
+            busy.any { only.isEmpty() || it == only } -> android.widget.ProgressBar(act).apply { indeterminateTintList = ColorStateList.valueOf(Palette.soft) }
+            else -> act.label("No videos found for “$words”.", 15.5f, Palette.soft).apply { gravity = Gravity.CENTER; pad(40, 60) }
+        }
+        if (body.getChildAt(0) !== content) {
+            body.removeAllViews()
+            body.addView(content, if (content is android.widget.ProgressBar) frame(dp(36), dp(36), Gravity.CENTER) else frame(MATCH, MATCH))
+        }
+    }
+
+    /** Before a search: the last ones, and the tags the user likes. */
+    private fun start(): View = with(act) {
+        val rows = column(gap = 0)
+        fun item(icon: Int, s: String) = rows.addView(row(icon(icon, 22, Palette.soft), label(s, 16f).apply { maxLines = 1 }.fill(), gap = 14).apply { pad(2, 13); button(s, radius = 8) { search(s) } })
+        fun head(s: String) = rows.addView(label(s, 17f, bold = true).apply { setPadding(0, dp(12), 0, dp(6)) })
+        val recent = view.getJSONArray("recent")
+        val tags = view.getJSONArray("tags")
+        if (recent.length() > 0) {
+            head("Recent")
+            for (i in 0 until recent.length()) item(R.drawable.ic_history, recent.getString(i))
+            rows.addView(pill("Clear recent searches", false) { host.send(ev("clear_searches")); update() }, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(8) })
+        }
+        if (tags.length() > 0) {
+            head("Tags you like")
+            for (i in 0 until tags.length()) item(R.drawable.ic_search, tags.getString(i).removePrefix("#"))
+        }
+        if (rows.childCount == 0) rows.addView(label("Find videos and creators on all three sites at once. Type a name to open that creator’s page.", 15.5f, Palette.soft)
+            .apply { gravity = Gravity.CENTER; pad(24, 60); setLineSpacing(dp(3).toFloat(), 1f) })
+        scroll(this, rows)
     }
 }
 
@@ -322,19 +501,24 @@ private fun Activity.back(host: Host, to: String) =
 /** Second step of the welcome: the three sites. */
 fun connectScreen(act: Activity, host: Host): View = with(act) {
     val rows = column(gap = 0)
-    for (s in (host.view("profile") as JSONObject).getJSONArray("sites").objects()) {
+    // YouTube first: its Google account then also signs in to TikTok.
+    for (s in (host.view("profile") as JSONObject).getJSONArray("sites").objects().sortedBy { "shorts tiktok reels".indexOf(it.getString("site")) }) {
         val site = s.getString("site")
+        val how = when (site) {
+            "shorts" -> "With your Google account"
+            "tiktok" -> "With Google, the TikTok app or a password"
+            else -> "With your Instagram name and password"
+        }
         val dot = View(this).apply { background = round(Palette.site(site), dp(5).toFloat()); size(10, 10) }
         val action = when {
-            s.getString("status") == "ask" -> pill("Answer", true) { host.send(ev("open_site").put("site", site)) }
             s.getBoolean("signed") -> icon(R.drawable.ic_check, 24, 0xFF10B981.toInt())
             else -> pill("Connect", false) { host.send(ev("sign_in").put("site", site)) }
         }
-        rows.addView(row(dot, column(label(s.getString("label"), 16f, bold = true), label(siteNote(s), 13.5f, Palette.soft), gap = 4).fill(), action, gap = 12).apply { pad(0, 10) })
+        rows.addView(row(dot, column(label(s.getString("label"), 16f, bold = true), label(if (s.getBoolean("signed")) siteNote(s) else how, 13.5f, Palette.soft), gap = 4).fill(), action, gap = 12).apply { pad(0, 10) })
     }
     val content = column(
         label("Connect your accounts", 24f, bold = true),
-        label("You sign in on each site's own page. Doomscroll never sees your password. With your account a site shows your own feed; without it, most stop after a few videos.", 15.5f, Palette.soft).apply { setLineSpacing(dp(3).toFloat(), 1f) },
+        label("Start with YouTube: TikTok can then use the same Google account. You sign in on each site's own page, and Doomscroll never sees your password. Without an account most sites stop after a few videos.", 15.5f, Palette.soft).apply { setLineSpacing(dp(3).toFloat(), 1f) },
         card(rows), pill("Start watching", true) { host.send(ev("finish")); host.go("feed") }, gap = 20,
     )
     scroll(act, content).apply { content.pad(24, 48) }
@@ -353,6 +537,9 @@ private fun sheet(act: Activity, content: LinearLayout, dark: Boolean = Palette.
         addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         setDimAmount(0.5f)
         setLayout(MATCH, MATCH)
+        addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        @Suppress("DEPRECATION") run { statusBarColor = Color.TRANSPARENT; navigationBarColor = Color.TRANSPARENT }
+        if (android.os.Build.VERSION.SDK_INT >= 29) isNavigationBarContrastEnforced = false
         setWindowAnimations(android.R.style.Animation_InputMethod)
     }
 }

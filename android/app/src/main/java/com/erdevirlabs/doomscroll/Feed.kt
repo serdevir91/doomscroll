@@ -105,7 +105,7 @@ class Feed(private val act: Activity, private val pages: Pages, private val send
         if (m != mode) {
             mode = m
             // Stops the end of `leave`, which would put the texts back in place.
-            if (m == "feed") { sheet.animate().cancel(); if (!dragging) sheet.translationY = 0f; sheet.animate().alpha(1f).setDuration(160).start() } else { sheet.animate().cancel(); sheet.alpha = 0f }
+            if (m == "feed") { sheet.animate().cancel(); if (!dragging) sheet.translationY = 0f; sheet.animate().alpha(1f).setDuration(160).withLayer().start() } else { sheet.animate().cancel(); sheet.alpha = 0f }
         }
         waits = if (m == "loading" || (m == "feed" && !ui.optBoolean("loaded"))) waits + 1 else 0
         // A short wait shows nothing; a sign that flashes looks slower than none.
@@ -183,6 +183,7 @@ class Feed(private val act: Activity, private val pages: Pages, private val send
         downY = e.y
         speed = VelocityTracker.obtain()
         event(JSONObject().put("t", "drag").put("up", up))
+        pages.hold(e.x, e.y)
         return true
     }
 
@@ -209,7 +210,7 @@ class Feed(private val act: Activity, private val pages: Pages, private val send
                 val far = abs(dy) > height * 0.22f || (abs(v) > dp(450) && (v < 0) == up && abs(dy) > dp(24))
                 val commit = e.actionMasked == MotionEvent.ACTION_UP && far && (up || canGoBack)
                 if (!commit) { pages.release(); sheet.animate().translationY(0f).setDuration(230).start() }
-                event(JSONObject().put("t", "drop").put("up", up).put("commit", commit))
+                event(JSONObject().put("t", "drop").put("up", up).put("commit", commit).put("felt", pages.inside))
             }
         }
         return true
@@ -218,7 +219,7 @@ class Feed(private val act: Activity, private val pages: Pages, private val send
     var canGoBack = false
 
     /** The video leaves; its texts go with it. */
-    fun leave() { sheet.animate().alpha(0f).setDuration(120).withEndAction { sheet.translationY = 0f }.start(); mode = "" }
+    fun leave() { sheet.animate().alpha(0f).setDuration(120).withLayer().withEndAction { sheet.translationY = 0f }.start(); mode = "" }
 
     /** Thin progress line; drag along it to seek. */
     private inner class Progress : View(act) {

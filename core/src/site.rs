@@ -39,12 +39,48 @@ impl Site {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Site::Tiktok => "tiktok",
+            Site::Reels => "reels",
+            Site::Shorts => "shorts",
+        }
+    }
+
+    /// The signed-in user's own page.
+    pub fn my_url(self, name: &str) -> String {
+        match self {
+            Site::Shorts => "https://m.youtube.com/feed/library".into(),
+            _ if name.is_empty() => self.feed_url().into(),
+            Site::Tiktok => format!("https://www.tiktok.com/@{name}"),
+            Site::Reels => format!("https://www.instagram.com/{name}/"),
+        }
+    }
+
     /// Address of a creator's page.
     pub fn author_url(self, author: &str) -> String {
         match self {
             Site::Tiktok => format!("https://www.tiktok.com/@{author}"),
             Site::Reels => format!("https://www.instagram.com/{author}/reels/"),
             Site::Shorts => format!("https://m.youtube.com/@{author}/shorts"),
+        }
+    }
+
+    /// Addresses of the site's own search, best first. Instagram's full search
+    /// needs an account; its page of popular videos does not.
+    pub fn search_urls(self, words: &str, signed: bool) -> Vec<String> {
+        let slug = encode(&words.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-"));
+        match self {
+            Site::Tiktok => vec![format!("https://www.tiktok.com/discover/{slug}")],
+            Site::Shorts => {
+                // The code at the end asks for Shorts only.
+                vec![format!("https://m.youtube.com/results?search_query={}&sp=EgIQCQ%253D%253D", encode(words))]
+            }
+            Site::Reels => {
+                let popular = format!("https://www.instagram.com/popular/{slug}/");
+                let full = format!("https://www.instagram.com/explore/search/keyword/?q={}", encode(words));
+                if signed { vec![full, popular] } else { vec![popular] }
+            }
         }
     }
 
@@ -95,6 +131,25 @@ pub fn may_open(url: &str) -> bool {
         && !host.ends_with(".onelink.me")
 }
 
+fn encode(s: &str) -> String {
+    s.bytes().fold(String::new(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    })
+}
+
+/// "Use TikTok app" on TikTok's sign-in page. Only TikTok's own app may get this
+/// link, because it holds the key of the sign-in.
+pub fn sign_in_app(url: &str) -> Option<&'static [&'static str]> {
+    let (scheme, rest) = url.split_once("://")?;
+    let tiktok = matches!(scheme, "tiktok" | "snssdk1180" | "snssdk1233");
+    (tiktok && rest.contains("login")).then_some(&["com.zhiliaoapp.musically", "com.ss.android.ugc.trill"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +162,27 @@ mod tests {
         assert!(!may_open("intent://instagram.com/#Intent;end"));
         assert!(!may_open("https://play.google.com/store/apps/details?id=x"));
         assert!(!may_open("https://tiktok.onelink.me/a"));
+    }
+
+    #[test]
+    fn sign_in_links_go_to_the_app_of_the_site() {
+        assert!(
+            sign_in_app("tiktok://webview?url=https%3A%2F%2Finapp.tiktokv.com%2Funified-wallet%2Flogin-confirm")
+                .is_some()
+        );
+        assert!(sign_in_app("snssdk1233://feed").is_none());
+        assert!(sign_in_app("https://www.tiktok.com/login").is_none());
+        assert!(sign_in_app("intent://login#Intent;end").is_none());
+    }
+
+    #[test]
+    fn search_addresses_keep_every_letter() {
+        assert_eq!(
+            Site::Tiktok.search_urls("Keçi  peyniri", false),
+            ["https://www.tiktok.com/discover/ke%C3%A7i-peyniri"]
+        );
+        assert_eq!(Site::Reels.search_urls("a&b", true).len(), 2);
+        assert!(Site::Reels.search_urls("a&b", true)[0].ends_with("?q=a%26b"));
     }
 
     #[test]

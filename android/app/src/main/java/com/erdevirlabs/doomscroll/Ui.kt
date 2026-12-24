@@ -125,7 +125,11 @@ class Initial(c: Context) : View(c) {
     private val letter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textAlign = Paint.Align.CENTER; typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     }
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = 0 }
     private var text = "D"
+
+    /** Thin circle that marks the open screen; 0 draws none. */
+    fun ring(color: Int) { edge.color = color; invalidate() }
 
     fun set(name: String, color: Int) {
         text = name.trim().ifEmpty { "D" }.let { it.substring(0, it.offsetByCodePoints(0, 1)) }.uppercase()
@@ -134,7 +138,12 @@ class Initial(c: Context) : View(c) {
     }
 
     override fun onDraw(c: Canvas) {
-        val r = minOf(width, height) / 2f
+        var r = minOf(width, height) / 2f
+        if (edge.color ushr 24 != 0) {
+            edge.strokeWidth = dp(2).toFloat()
+            c.drawCircle(width / 2f, height / 2f, r - edge.strokeWidth / 2, edge)
+            r -= dp(3)
+        }
         c.drawCircle(width / 2f, height / 2f, r, fill)
         letter.textSize = r * 0.95f
         c.drawText(text, width / 2f, height / 2f - (letter.ascent() + letter.descent()) / 2, letter)

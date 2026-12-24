@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
 
 const MAX_HISTORY: usize = 500;
 const MAX_LIST: usize = 2000;
@@ -31,6 +34,68 @@ pub struct Stats {
     pub seconds: f64,
 }
 
+/// One signed-in account of a site. Number 0 uses the app's own cookie store,
+/// every other number has a store of its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Account {
+    pub id: u32,
+    /// The user's name on the site, when the site shows it.
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Accounts {
+    pub active: u32,
+    pub list: Vec<Account>,
+}
+
+impl Default for Accounts {
+    fn default() -> Self {
+        Accounts { active: 0, list: vec![Account::default()] }
+    }
+}
+
+impl Accounts {
+    /// Number for a new account.
+    pub fn next(&self) -> u32 {
+        self.list.iter().map(|a| a.id).max().map_or(0, |m| m + 1)
+    }
+
+    pub fn add(&mut self, id: u32) {
+        self.list.push(Account { id, name: String::new() });
+        self.active = id;
+    }
+
+    /// The last account stays as an empty place for the next sign-in.
+    pub fn remove(&mut self, id: u32) {
+        self.list.retain(|a| a.id != id);
+        if self.list.is_empty() {
+            self.list.push(Account { id, name: String::new() });
+        }
+        if !self.list.iter().any(|a| a.id == self.active) {
+            self.active = self.list[0].id;
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.list.iter().find(|a| a.id == self.active).map_or("", |a| &a.name)
+    }
+
+    /// Returns true when the name is new.
+    pub fn rename(&mut self, name: &str) -> bool {
+        let active = self.active;
+        match self.list.iter_mut().find(|a| a.id == active) {
+            Some(a) if a.name != name => {
+                a.name = name.into();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -50,6 +115,9 @@ pub struct Profile {
     pub liked: Vec<Video>,
     pub saved: Vec<Video>,
     pub history: Vec<Video>,
+    pub accounts: BTreeMap<Site, Accounts>,
+    /// Last searches, newest first.
+    pub searches: Vec<String>,
 }
 
 impl Default for Profile {
@@ -69,6 +137,8 @@ impl Default for Profile {
             liked: vec![],
             saved: vec![],
             history: vec![],
+            accounts: BTreeMap::new(),
+            searches: vec![],
         }
     }
 }
@@ -80,19 +150,14 @@ impl Profile {
         if p.since == 0 {
             p.since = now;
         }
+        p.mixer.complete();
         p
     }
 
-    /// Writes a new file first, so a crash never leaves half a profile.
-    pub fn store(&self, file: &Path) -> std::io::Result<()> {
-        let tmp = file.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec(self)?)?;
-        f.sync_all()?;
-        if file.exists() {
-            fs::rename(file, file.with_extension("bak"))?;
-        }
-        fs::rename(&tmp, file)
+    pub fn searched(&mut self, words: &str) {
+        self.searches.retain(|s| s.to_lowercase() != words.to_lowercase());
+        self.searches.insert(0, words.into());
+        self.searches.truncate(12);
     }
 
     pub fn watched(&mut self, v: Video, seconds: f64, day: u64) {
@@ -128,6 +193,50 @@ impl Profile {
         }
         put(list, v, MAX_LIST);
         true
+    }
+}
+
+/// Writes a new file first, so a crash never leaves half a profile.
+fn store(file: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = file.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    if file.exists() {
+        fs::rename(file, file.with_extension("bak"))?;
+    }
+    fs::rename(&tmp, file)
+}
+
+/// Writes the profile on its own thread: a write takes long enough to be seen in a swipe.
+pub struct Writer {
+    jobs: Sender<Vec<u8>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Writer {
+    pub fn new(file: PathBuf) -> Writer {
+        let (jobs, inbox) = channel::<Vec<u8>>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        std::thread::spawn(move || {
+            for data in inbox {
+                flag.store(store(&file, &data).is_err(), Ordering::Relaxed);
+            }
+        });
+        Writer { jobs, failed }
+    }
+
+    pub fn save(&self, p: &Profile) {
+        let sent = serde_json::to_vec(p).is_ok_and(|data| self.jobs.send(data).is_ok());
+        if !sent {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// True once after a write that did not work.
+    pub fn failed(&self) -> bool {
+        self.failed.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -181,8 +290,10 @@ mod tests {
         assert_eq!(p.since, 5);
         p.name = "Ada".into();
         p.watched(video("u"), 12.0, 3);
-        p.store(&file).unwrap();
-        p.store(&file).unwrap();
+        store(&file, &serde_json::to_vec(&p).unwrap()).unwrap();
+        store(&file, &serde_json::to_vec(&p).unwrap()).unwrap();
+        fs::write(&file, br#"{"mixer":{"boost":{},"score":{}}}"#).unwrap();
+        assert_eq!(Profile::load(&file, 9).mixer.boost.len(), 3, "a missing site is filled in");
         fs::write(&file, b"{broken").unwrap();
         let back = Profile::load(&file, 9);
         assert_eq!((back.name.as_str(), back.since, back.history.len()), ("Ada", 5, 1));
