@@ -108,6 +108,8 @@ class Updater(private val act: Activity, private val say: (String) -> Unit) {
         }
     }
 
+    fun close() {}
+
     private companion object {
         const val API = "https://api.github.com/repos/serdevir91/doomscroll/releases/latest"
         const val DONE = "com.erdevirlabs.doomscroll.INSTALLED"

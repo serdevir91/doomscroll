@@ -288,12 +288,12 @@
     if (e.getAttribute('data-ds') !== how) e.setAttribute('data-ds', how);
   }
 
-  /** Instagram loads a video only when it plays; the next one has to be ready before. */
+  /** Instagram loads a video only when it plays; the next two have to be ready before. */
   function preload(v) {
     var top = v.getBoundingClientRect().top, h = innerHeight;
     all('video').forEach(function (x) {
       var d = x.getBoundingClientRect().top - top;
-      if (d > h * 0.5 && d < h * 1.5 && x.preload === 'none' && !x.readyState) x.preload = 'auto';
+      if (d > h * 0.5 && d < h * 2.5 && x.preload === 'none' && !x.readyState) x.preload = 'auto';
     });
   }
 
@@ -327,6 +327,8 @@
       all('video').forEach(freeze);
       // Instagram loads a video only when it plays. This one is up next.
       if (v && !v.readyState && v.preload === 'none' && !closed.has(v)) v.preload = 'auto';
+      // The one after it loads while this one waits, so the page is ready again at once.
+      if (IG && v && v.readyState > 2) preload(v);
       return;
     }
     if (!v) return;

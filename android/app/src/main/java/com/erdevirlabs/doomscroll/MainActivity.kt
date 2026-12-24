@@ -1,6 +1,7 @@
 package com.erdevirlabs.doomscroll
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
@@ -41,6 +42,7 @@ class MainActivity : Activity(), Host {
     private lateinit var emptyButton: TextView
     private lateinit var notice: Notice
     private lateinit var updater: Updater
+    override lateinit var shop: Shop
     private lateinit var siteName: TextView
     private lateinit var siteAccounts: View
     private lateinit var me: Initial
@@ -60,6 +62,7 @@ class MainActivity : Activity(), Host {
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
         script = Native.open(filesDir.path)
         updater = Updater(this) { notice.show(it) }
+        shop = Shop(this, { notice.show(it) }) { if (at in listOf("profile", "supporter")) redraw() }
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         else @Suppress("DEPRECATION") {
             window.decorView.systemUiVisibility =
@@ -71,16 +74,28 @@ class MainActivity : Activity(), Host {
         ui = reply(ev("tick"))
         Palette.apply(this, ui.optString("theme"))
         build()
+        room = memory()
         send(start())
         if (!ui.optBoolean("ready")) go("welcome")
         updater.check(false)
     }
 
-    private fun start() = ev("start").put("many", MANY_ACCOUNTS)
+    private fun start() = ev("start").put("many", MANY_ACCOUNTS).put("pages", room)
+
+    /** Every page keeps a video ready, but costs memory; after a crash fewer pages open. */
+    private var room = 0
+
+    private fun memory(): Int {
+        val m = ActivityManager.MemoryInfo().also { getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
+        val gb = m.totalMem / 1e9
+        return if (m.lowMemory || gb < 4) 3 else if (gb < 6.5) 4 else 6
+    }
+
 
     private fun build() {
         pages = Pages(this, script, { send(it) }) {
             // The page process died; start it again.
+            if (resumed) room = 3
             handler.post { pages.destroy(); mode = ""; build(); send(start()); go(at) }
         }
         feed = Feed(this, pages, { send(it) }, ::more)
@@ -159,15 +174,17 @@ class MainActivity : Activity(), Host {
 
     private fun run(c: JSONObject) {
         val site = c.optString("site")
+        val page = c.optString("page")
         when (c.getString("c")) {
-            "load" -> pages.load(site, c.getString("url"))
-            "eval" -> pages.eval(site, c.getString("js"))
-            "show" -> pages.show(site, c.getBoolean("on"))
-            "peek" -> pages.peek(if (c.isNull("site")) null else site, c.getBoolean("inside"))
+            "load" -> pages.load(page, c.getString("url"))
+            "close" -> pages.close(page)
+            "eval" -> pages.eval(page, c.getString("js"))
+            "show" -> pages.show(page, c.getBoolean("on"))
+            "peek" -> pages.peek(if (c.isNull("page")) null else page, c.getBoolean("inside"))
             "front" -> {
                 if (c.getString("via") != "cut") feed.leave()
                 // Later, because the core is still busy with this event.
-                pages.front(site, c.getString("via")) { handler.post { send(ev("settled")) } }
+                pages.front(page, c.getString("via")) { handler.post { send(ev("settled")) } }
             }
             "reveal" -> pages.reveal()
             "cover" -> pages.cover()
@@ -253,14 +270,24 @@ class MainActivity : Activity(), Host {
                 to == "connect" -> connectScreen(this, this)
                 to == "search" -> SearchScreen(this, this) { pages.more() }
                 to == "edit" -> editScreen(this, this, false)
+                to == "supporter" -> supporterScreen(this, this)
                 to.startsWith("library:") -> libraryScreen(this, this, to.substringAfter(':'))
                 else -> profileScreen(this, this)
             }, frame(MATCH, MATCH))
         }
         cover()
         if ((before == "feed") != (to == "feed")) playing()
+        if (to == "profile") review()
         drawNav()
         layout()
+    }
+
+    /** Asks for a review once, when the user looks at a profile that already has some history. */
+    private fun review() {
+        val once = getSharedPreferences("review", MODE_PRIVATE)
+        if (!shop.open || once.getBoolean("asked", false) || (view("profile") as JSONObject).optLong("videos") < 100) return
+        once.edit().putBoolean("asked", true).apply()
+        shop.rate(false)
     }
 
     private fun cover() {
@@ -283,7 +310,7 @@ class MainActivity : Activity(), Host {
 
     private fun drawNav() {
         nav.removeAllViews()
-        nav.visibility = if (mode == "site" || at in listOf("welcome", "connect", "edit")) View.GONE else View.VISIBLE
+        nav.visibility = if (mode == "site" || at in listOf("welcome", "connect", "edit", "supporter")) View.GONE else View.VISIBLE
         val black = at == "feed"
         nav.setBackgroundColor(if (black) Color.BLACK else Palette.bg)
         val on = if (black) Color.WHITE else Palette.text
@@ -374,6 +401,8 @@ class MainActivity : Activity(), Host {
 
     override fun onDestroy() {
         super.onDestroy()
+        updater.close()
+        shop.close()
         pages.destroy()
     }
 
@@ -388,7 +417,7 @@ class MainActivity : Activity(), Host {
             pages.popupBack() -> Unit
             mode == "site" -> pages.page()?.let { if (it.canGoBack() && !ui.optString("key").isNotEmpty()) it.goBack() else send(ev("close_site")) }
             at == "connect" && !ui.optBoolean("ready") -> go("welcome")
-            at == "edit" -> go("profile")
+            at == "edit" || at == "supporter" -> go("profile")
             at != "feed" && at != "welcome" -> go("feed")
             else -> moveTaskToBack(true)
         }

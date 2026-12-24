@@ -111,6 +111,37 @@ impl Site {
     }
 }
 
+/// One page of a site. Several pages of a site hold several of its videos ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct Tab {
+    pub site: Site,
+    pub n: u8,
+}
+
+impl Tab {
+    /// The page that also opens the site's own views, such as its sign-in.
+    pub fn first(site: Site) -> Tab {
+        Tab { site, n: 0 }
+    }
+}
+
+impl From<Tab> for String {
+    fn from(t: Tab) -> String {
+        if t.n == 0 { t.site.name().into() } else { format!("{}:{}", t.site.name(), t.n) }
+    }
+}
+
+impl TryFrom<String> for Tab {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Tab, String> {
+        let (name, n) = s.split_once(':').unwrap_or((&s, "0"));
+        let site = Site::ALL.into_iter().find(|x| x.name() == name).ok_or("unknown site")?;
+        Ok(Tab { site, n: n.parse().map_err(|_| "bad page number")? })
+    }
+}
+
 fn split(url: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = url.split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());

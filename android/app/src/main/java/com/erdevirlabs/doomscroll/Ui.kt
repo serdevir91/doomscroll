@@ -20,7 +20,10 @@ import android.widget.TextView
 /** Colours of the app screens. The feed itself is always black. */
 object Palette {
     const val ACCENT = 0xFFFF3B5C.toInt()
-    val AVATARS = intArrayOf(ACCENT, 0xFF7C5CFF.toInt(), 0xFF0EA5E9.toInt(), 0xFF10B981.toInt(), 0xFFF59E0B.toInt(), 0xFF64748B.toInt())
+    val AVATARS = intArrayOf(ACCENT, 0xFF7C5CFF.toInt(), 0xFF0EA5E9.toInt(), 0xFF10B981.toInt(), 0xFFF59E0B.toInt(), 0xFF64748B.toInt(),
+        0xFFDB2777.toInt(), 0xFF4F46E5.toInt(), 0xFF0F766E.toInt(), 0xFF65A30D.toInt(), 0xFFB45309.toInt(), 0xFF27272A.toInt())
+    /** The colours after these belong to supporters. */
+    const val FREE = 6
 
     var dark = true; private set
     var bg = 0; private set

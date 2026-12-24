@@ -42,8 +42,9 @@ val MANY_ACCOUNTS by lazy { WebViewFeature.isFeatureSupported(WebViewFeature.MUL
 private val HOME = mapOf("tiktok" to "https://www.tiktok.com", "reels" to "https://www.instagram.com", "shorts" to "https://m.youtube.com")
 
 /**
- * The three pages, drawn by the system itself. Only the page in front is visible;
- * hidden pages use no drawing time.
+ * The pages of the sites, drawn by the system itself. A site can have several
+ * ("shorts", "shorts:1"), so that several videos wait. Only the page in front is
+ * visible; hidden pages use no drawing time.
  */
 @SuppressLint("ViewConstructor")
 class Pages(
@@ -71,7 +72,6 @@ class Pages(
         set(on) { field = on; if (!on) closePopup() }
 
     init {
-        for (s in SITES) web[s] = page(s, null).also { addView(it, LayoutParams(MATCH, MATCH)) }
         addView(curtain, LayoutParams(MATCH, MATCH))
     }
 
@@ -120,19 +120,35 @@ class Pages(
         webChromeClient = Chrome(site)
     }
 
-    private fun page(site: String, store: String?) = view(site, store).apply {
+    private fun page(id: String) = view(site(id), stores[site(id)]).apply {
         visibility = INVISIBLE
-        webViewClient = object : Client(site) {
+        webViewClient = object : Client(site(id)) {
             override fun onPageStarted(v: WebView, url: String, icon: Bitmap?) = inject(v)
             override fun onPageFinished(v: WebView, url: String) { inject(v); accounts() }
             override fun doUpdateVisitedHistory(v: WebView, url: String, reload: Boolean) =
-                event(JSONObject().put("t", "url").put("site", site).put("url", url))
+                event(JSONObject().put("t", "url").put("page", id).put("url", url))
         }
     }
 
     private fun inject(v: WebView) {
-        val site = web.entries.firstOrNull { it.value === v }?.key ?: return
-        v.evaluateJavascript(script) { event(JSONObject().put("t", "injected").put("site", site)) }
+        val id = web.entries.firstOrNull { it.value === v }?.key ?: return
+        v.evaluateJavascript(script) { event(JSONObject().put("t", "injected").put("page", id)) }
+    }
+
+    private fun site(id: String) = id.substringBefore(':')
+
+    /** Pages open with their first address. */
+    private fun open(id: String) = web.getOrPut(id) { page(id).also { addView(it, 0, LayoutParams(MATCH, MATCH)) } }
+
+    fun close(id: String) {
+        val old = web.remove(id) ?: return
+        shown -= id
+        polled -= id
+        if (front == id) front = null
+        if (peek == id) peek = null
+        removeView(old)
+        // Later, because this can run inside a call of the old view.
+        post { old.destroy() }
     }
 
     // ---------------------------------------------------------------- accounts
@@ -155,17 +171,15 @@ class Pages(
     fun account(site: String, store: String?) {
         if (stores[site] == store) return
         if (store == null) stores -= site else stores[site] = store
-        val old = web.getValue(site)
-        val new = page(site, store)
-        val at = indexOfChild(old)
+        // It opens again, in front if it was there, with the next address.
+        val old = web.remove(site) ?: return
+        val new = open(site)
         new.visibility = old.visibility
         new.translationY = old.translationY
         new.translationZ = old.translationZ
         removeView(old)
         // Later, because this can run inside a call of the old view.
         post { old.destroy() }
-        web[site] = new
-        addView(new, at, LayoutParams(MATCH, MATCH))
     }
 
     /** Signs out one account. */
@@ -280,14 +294,14 @@ class Pages(
     fun poll(now: Long) {
         // While pages slide every moment belongs to the drawing.
         if (dead || sliding || dragging) return
-        for ((s, w) in web) {
-            val every = if (s == front) 250 else if (s in shown) 400 else 3000
+        for ((s, w) in web.toList()) {
+            val every = if (s == front) 250 else if (s in shown) 300 else 3000
             if (now - (polled[s] ?: 0) < every) continue
             polled[s] = now
             // An empty state tells the core that the page is something else, such as a sign-in page.
             w.evaluateJavascript("window.__ds?__ds.state():'{}'") { raw ->
                 val json = text(raw) ?: return@evaluateJavascript
-                if (web[s] === w) event(JSONObject().put("t", "page").put("site", s).put("state", JSONObject(json)))
+                if (web[s] === w) event(JSONObject().put("t", "page").put("page", s).put("state", JSONObject(json)))
             }
         }
         if (siteOpen && now - (polled["accounts"] ?: 0) > 1000) { polled["accounts"] = now; accounts() }
@@ -301,13 +315,14 @@ class Pages(
 
     private fun text(raw: String) = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
 
-    fun load(s: String, url: String) = web.getValue(s).loadUrl(url)
-    fun eval(s: String, js: String) = web.getValue(s).evaluateJavascript("window.__ds&&__ds.$js", null)
+    fun load(s: String, url: String) = open(s).loadUrl(url)
+    fun eval(s: String, js: String) { web[s]?.evaluateJavascript("window.__ds&&__ds.$js", null) }
     fun page() = front?.let { web[it] }
 
     fun show(s: String, on: Boolean) {
+        val w = web[s] ?: return
         if (on) shown += s else shown -= s
-        web.getValue(s).visibility = if (on) VISIBLE else INVISIBLE
+        w.visibility = if (on) VISIBLE else INVISIBLE
         if (!sliding && !dragging) park(s)
     }
 
@@ -316,14 +331,14 @@ class Pages(
      * the bottom edge keeps it alive and ready at almost no cost.
      */
     private fun park(s: String) {
-        val w = web.getValue(s)
+        val w = web[s] ?: return
         w.translationY = if (s == front || height == 0) 0f else height - 1f
         w.translationZ = if (s == front) 1f else 0f
     }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         super.onSizeChanged(w, h, ow, oh)
-        if (!sliding) SITES.forEach(::park)
+        if (!sliding) web.keys.forEach(::park)
     }
 
     // ---------------------------------------------------------------- movement
@@ -337,15 +352,15 @@ class Pages(
         dragging = true
         this.inside = inside
         peek = s
-        s?.let { web.getValue(it).apply { animate().cancel(); translationY = this@Pages.height.toFloat(); translationZ = 1f; visibility = VISIBLE } }
+        s?.let { web[it]?.apply { animate().cancel(); translationY = this@Pages.height.toFloat(); translationZ = 1f; visibility = VISIBLE } }
     }
 
     fun hold(x: Float, y: Float) { if (inside) page()?.let { finger.down(it, x, y) } }
 
     fun drag(dy: Float) {
         if (inside) return finger.move(dy)
-        front?.let { web.getValue(it).translationY = dy }
-        peek?.let { web.getValue(it).translationY = dy + height }
+        front?.let { web[it]?.translationY = dy }
+        peek?.let { web[it]?.translationY = dy + height }
     }
 
     fun release() {
@@ -356,7 +371,7 @@ class Pages(
         front?.let { slide(it, 0f) {} }
         p?.let { s ->
             slide(s, h) {
-                if (s != front && s !in shown) web.getValue(s).visibility = INVISIBLE
+                if (s != front && s !in shown) web[s]?.visibility = INVISIBLE
                 if (s != front) park(s)
             }
         }
@@ -364,14 +379,15 @@ class Pages(
     }
 
     private fun slide(s: String, to: Float, end: () -> Unit) {
-        web.getValue(s).animate().translationY(to).setDuration(230).setInterpolator(ease).withEndAction(end).start()
+        val w = web[s] ?: return end()
+        w.animate().translationY(to).setDuration(230).setInterpolator(ease).withEndAction(end).start()
     }
 
     /** Brings [s] to the front; [end] runs when the slide is over. */
     fun front(s: String, via: String, end: () -> Unit) {
         val old = front
         val h = height.toFloat()
-        val view = web.getValue(s)
+        val view = open(s)
         front = s
         peek = null
         dragging = false
@@ -379,7 +395,7 @@ class Pages(
         view.visibility = VISIBLE
         val over = {
             sliding = false
-            SITES.forEach(::park)
+            web.keys.forEach(::park)
             end()
         }
         when (via) {
@@ -399,7 +415,7 @@ class Pages(
             "wait_down" -> {
                 sliding = true
                 from = -1
-                web.getValue(old ?: s).animate().translationY(h).setDuration(200).setInterpolator(ease).withEndAction {
+                (web[old] ?: view).animate().translationY(h).setDuration(200).setInterpolator(ease).withEndAction {
                     curtain.visibility = VISIBLE
                     over()
                 }.start()
@@ -413,7 +429,7 @@ class Pages(
     fun reveal() {
         if (curtain.visibility != VISIBLE) return
         curtain.visibility = GONE
-        front?.let { web.getValue(it).translationY = from * height.toFloat(); slide(it, 0f) {} }
+        front?.let { web[it]?.translationY = from * height.toFloat(); slide(it, 0f) {} }
     }
 
     /** Passes the swipe on to the site in front and gives it a clean end. */

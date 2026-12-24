@@ -170,29 +170,27 @@ impl Mixer {
         raw.into_iter().map(|(s, v)| (s, MIN_SHARE + free * v / total)).collect()
     }
 
-    /// Picks the next site from the waiting videos. `roll` is 0..1.
-    pub fn pick(&self, waiting: &[(Site, Vec<String>)], roll: f64) -> Option<Site> {
+    /// Picks one of the waiting videos and returns its place in the list. `roll` is 0..1.
+    pub fn pick(&self, waiting: &[(Site, Vec<String>)], roll: f64) -> Option<usize> {
         let sites: Vec<Site> = waiting.iter().map(|w| w.0).collect();
         let mut share = self.shares(&sites);
         if self.streak >= MAX_STREAK && share.len() > 1 {
             share.retain(|s, _| Some(*s) != self.last);
         }
-        for (site, topics) in waiting {
-            if let Some(v) = share.get_mut(site) {
-                *v *= 0.25 + 1.5 * self.affinity(topics);
-                if Some(*site) == self.last {
-                    *v *= AGAIN;
-                }
-            }
-        }
-        let mut left = roll * share.values().sum::<f64>();
-        for (site, v) in &share {
-            left -= v;
+        let weight = |(site, topics): &(Site, Vec<String>)| {
+            let same = sites.iter().filter(|s| *s == site).count() as f64;
+            let again = if Some(*site) == self.last { AGAIN } else { 1.0 };
+            share.get(site).map_or(0.0, |v| v / same * again * (0.25 + 1.5 * self.affinity(topics)))
+        };
+        let weights: Vec<f64> = waiting.iter().map(weight).collect();
+        let mut left = roll * weights.iter().sum::<f64>();
+        for (i, w) in weights.iter().enumerate() {
+            left -= w;
             if left < 0.0 {
-                return Some(*site);
+                return Some(i);
             }
         }
-        share.keys().last().copied()
+        weights.iter().rposition(|w| *w > 0.0)
     }
 
     /// Records that `site` is on screen, for the streak limit.
@@ -215,6 +213,10 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pick(m: &Mixer, w: &[(Site, Vec<String>)], roll: f64) -> Option<Site> {
+        m.pick(w, roll).map(|i| w[i].0)
+    }
 
     fn waiting(tags: [&str; 3]) -> Vec<(Site, Vec<String>)> {
         Site::ALL.iter().zip(tags).map(|(s, t)| (*s, topics_of(*s, "", t))).collect()
@@ -246,7 +248,7 @@ mod tests {
         let mut m = Mixer::default();
         m.boost.insert(Site::Shorts, 0.0);
         for i in 0..100 {
-            assert_ne!(m.pick(&waiting(["", "", ""]), f64::from(i) / 100.0), Some(Site::Shorts));
+            assert_ne!(pick(&m, &waiting(["", "", ""]), f64::from(i) / 100.0), Some(Site::Shorts));
         }
     }
 
@@ -256,9 +258,9 @@ mod tests {
         m.shown(Site::Tiktok);
         m.shown(Site::Tiktok);
         for i in 0..100 {
-            assert_ne!(m.pick(&waiting(["", "", ""]), f64::from(i) / 100.0), Some(Site::Tiktok));
+            assert_ne!(pick(&m, &waiting(["", "", ""]), f64::from(i) / 100.0), Some(Site::Tiktok));
         }
-        assert_eq!(m.pick(&[(Site::Tiktok, vec![])], 0.5), Some(Site::Tiktok));
+        assert_eq!(pick(&m, &[(Site::Tiktok, vec![])], 0.5), Some(Site::Tiktok));
     }
 
     #[test]
@@ -269,7 +271,7 @@ mod tests {
         }
         m.dislike(&topics_of(Site::Shorts, "", "#pranks"));
         let w = waiting(["#news", "so cute #cats #fyp", "#pranks"]);
-        let count = |site| (0..1000).filter(|i| m.pick(&w, f64::from(*i) / 1000.0) == Some(site)).count();
+        let count = |site| (0..1000).filter(|i| pick(&m, &w, f64::from(*i) / 1000.0) == Some(site)).count();
         assert!(count(Site::Reels) > count(Site::Tiktok));
         assert!(count(Site::Tiktok) > 2 * count(Site::Shorts));
         assert_eq!(m.favourites(3), ["#cats"]);

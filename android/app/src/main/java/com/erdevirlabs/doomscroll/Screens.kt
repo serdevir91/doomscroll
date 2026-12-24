@@ -36,6 +36,7 @@ interface Host {
     fun send(e: JSONObject): JSONObject
     fun view(what: String): Any
     fun go(screen: String)
+    val shop: Shop
     fun checkUpdate()
     fun signOut()
     fun openLink(url: String)
@@ -67,7 +68,10 @@ fun time(seconds: Double): String {
 fun profileScreen(act: Activity, host: Host): View = with(act) {
     val p = host.view("profile") as JSONObject
     val avatar = Initial(this).apply { set(p.getString("name"), p.getInt("color")); size(76, 76) }
-    val name = label(p.getString("name").ifEmpty { "Your profile" }, 22f, bold = true)
+    val name = row(label(p.getString("name").ifEmpty { "Your profile" }, 22f, bold = true), gap = 8).apply {
+        if (host.shop.open && host.shop.owned) addView(label("Supporter", 12f, Color.WHITE, true).pad(8, 4).apply { background = round(Palette.ACCENT, dp(8).toFloat()) },
+            LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) })
+    }
     val since = SimpleDateFormat("MMMM yyyy", Locale.ENGLISH).format(Date(p.getLong("since")))
     val handle = label((if (p.getString("handle").isEmpty()) "" else "@${p.getString("handle")}  ·  ") + "since $since", 14f, Palette.soft)
     val edit = icon(R.drawable.ic_edit, 22, Palette.text).pad(11, 11).size(44, 44).button("Edit profile", radius = 22) { host.go("edit") }
@@ -100,7 +104,8 @@ fun profileScreen(act: Activity, host: Host): View = with(act) {
 
     fun item(s: String, action: () -> Unit) = label(s, 15.5f).pad(16, 15).button(null, radius = 0, action = action)
     val version = packageManager.getPackageInfo(packageName, 0).versionName
-    val rest = column(
+    val rest = column(*listOfNotNull(
+        if (host.shop.open) item(if (host.shop.owned) "You are a supporter" else "Become a supporter") { host.go("supporter") } else null,
         item("Reset what the mix has learned") {
             ask(act, "Reset your mix?", "Tags, creators and site scores start again from zero. Liked and saved videos stay.", "Reset") {
                 host.send(ev("reset_taste")); host.go("profile")
@@ -113,8 +118,9 @@ fun profileScreen(act: Activity, host: Host): View = with(act) {
             ask(act, "Sign out everywhere?", "TikTok, Instagram and YouTube are signed out in this app. Your Doomscroll profile stays.", "Sign out") { host.signOut() }
         },
         item("Check for updates  ·  $version") { host.checkUpdate() },
-        item("Source code and help") { host.openLink("https://github.com/serdevir91/doomscroll") },
-    ).apply { background = round(Palette.card, dp(14).toFloat()); clipToOutline = true }
+        if (host.shop.open) item("Rate Doomscroll") { host.shop.rate(true) } else item("Source code and help") { host.openLink("https://github.com/serdevir91/doomscroll") },
+        item("Privacy") { host.openLink("https://serdevir91.github.io/doomscroll/privacy.html") },
+    ).toTypedArray()).apply { background = round(Palette.card, dp(14).toFloat()); clipToOutline = true }
 
     val parts = listOfNotNull(
         head, if (bio.isEmpty()) null else label(bio, 15f), numbers, lists,
@@ -462,15 +468,20 @@ fun editScreen(act: Activity, host: Host, first: Boolean): View = with(act) {
     val name = field("Name", p.getString("name"), 40, words)
     val handle = field("Handle", p.getString("handle"), 24, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
     val bio = field("About you", p.getString("bio"), 120, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-    val colors = row(gap = 0)
+    val dots = ArrayList<View>()
     fun draw() {
         avatar.set(name.text.toString(), color)
-        for (i in 0 until colors.childCount) colors.getChildAt(i).let { it.alpha = if (i == color) 1f else 0.4f; it.isSelected = i == color }
+        dots.forEachIndexed { i, v -> v.alpha = if (i == color) 1f else 0.4f; v.isSelected = i == color }
     }
-    Palette.AVATARS.forEachIndexed { i, c ->
-        val v = View(this).button("Colour ${i + 1}", c, 17) { color = i; draw() }
-        colors.addView(v, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(12) })
-    }
+    val shown = if (first) Palette.FREE else Palette.AVATARS.size
+    val colors = column(*(0 until shown).chunked(Palette.FREE).map { line ->
+        row(*line.map { i ->
+            val locked = i >= Palette.FREE && !host.shop.owned
+            View(this).button("Colour ${i + 1}" + if (locked) ", for supporters" else "", Palette.AVATARS[i], 17) {
+                if (locked) host.go("supporter") else { color = i; draw() }
+            }.size(34, 34).also { dots += it }
+        }.toTypedArray(), gap = 12)
+    }.toTypedArray(), gap = 12)
     name.addTextChangedListener(object : android.text.TextWatcher {
         override fun afterTextChanged(s: android.text.Editable) = draw()
         override fun beforeTextChanged(s: CharSequence, a: Int, b: Int, c: Int) {}
@@ -493,6 +504,21 @@ fun editScreen(act: Activity, host: Host, first: Boolean): View = with(act) {
         row(avatar.size(72, 72), colors, gap = 18), name, handle, bio, pill("Save", true) { save() }, gap = 16,
     )
     scroll(act, content).apply { if (first) content.pad(24, 48) }
+}
+
+/** The one thing for sale, in the Google Play build only. */
+fun supporterScreen(act: Activity, host: Host): View = with(act) {
+    val shop = host.shop
+    fun gain(s: String) = row(icon(R.drawable.ic_check, 20, Palette.ACCENT), label(s, 15.5f).fill(), gap = 12)
+    val buy = if (shop.owned) label("You are a supporter. Thank you!", 16f, bold = true)
+    else pill("Become a supporter" + (shop.price?.let { "  ·  $it" } ?: ""), true) { shop.buy() }.apply { minHeight = dp(50) }
+    scroll(act, column(
+        row(back(host, "profile"), label("Doomscroll Supporter", 20f, bold = true), gap = 6),
+        label("Doomscroll is free and has no ads of its own. If you like it, you can support the work on it once.", 16f, Palette.soft).apply { setLineSpacing(dp(3).toFloat(), 1f) },
+        card(gain("Six more colours for your profile"), gain("A supporter badge next to your name"), gain("One payment, no subscription"), gap = 16),
+        label("The feed, search, accounts and every other feature stay free for everyone. This purchase changes nothing on TikTok, Instagram or YouTube.", 13.5f, Palette.soft),
+        buy, pill("Restore purchases", false) { shop.restore(true) }, gap = 18,
+    ))
 }
 
 private fun Activity.back(host: Host, to: String) =

@@ -12,7 +12,7 @@ One vertical feed that mixes TikTok, Instagram Reels and YouTube Shorts, with on
 
 ## What it does
 
-- **One swipe, three sites.** Each swipe brings the next video from TikTok, Reels or Shorts. It has loaded in the background, so it starts at once.
+- **One swipe, three sites.** Each swipe brings the next video from TikTok, Reels or Shorts. Up to five videos have loaded in the background, so the next one starts at once.
 - **One look.** The same buttons, captions and progress line on every video. The sites' own controls are hidden.
 - **Your profile.** Name, picture, watch statistics, and a library with your liked, saved and watched videos from all three sites.
 - **Search on all three sites.** One search shows videos from TikTok, Instagram and YouTube together. A result plays in the feed.
@@ -49,7 +49,7 @@ Doomscroll cannot take over a sign-in from your browser. Android keeps the cooki
 
 ## How it works
 
-The app keeps the three official mobile sites open in three WebViews. A small script hides their controls, reads what is on screen (creator, caption, counts) and presses the site's own buttons when you press ours. The page in front is drawn, and the one that comes next is ready behind it. When the next video is on the same site, your finger scrolls the site itself, so the video follows it without a break.
+The app keeps the three official mobile sites open in up to six WebViews, so that several videos wait while you watch one. Phones with less memory get fewer: four below 6 GB, three below 4 GB. Signed out, TikTok and Instagram get one each, because they end a guest's feed after a few videos. A small script hides their controls, reads what is on screen (creator, caption, counts) and presses the site's own buttons when you press ours. The page in front is drawn, and the one that comes next is ready behind it. Only when nothing else is ready does your finger scroll the site itself.
 
 Everything the app decides happens in a Rust core on the phone:
 
@@ -59,6 +59,17 @@ Everything the app decides happens in a Rust core on the phone:
 - Every enabled site keeps at least 12 % of the draw, and one site plays at most 2 videos in a row while another one waits. The site on screen is drawn less often, so the sites mix well.
 
 Which videos a site offers is still up to that site.
+
+### How fast is the next video?
+
+Time from the end of the swipe to the first moving picture, on a connection held at 2.5 Mbit/s with 120 ms delay, signed out, two runs of each version:
+
+| | 0.3.0 | 0.4.0 |
+|---|---|---|
+| 20 swipes, one every 3 seconds | 3 took more than a second, 2 had not started before the next swipe | all within 0.3 s |
+| 24 swipes as fast as possible | 3 within 0.3 s | 14 within 0.3 s |
+
+The page process uses about 80 MB more memory for this. A very slow connection still sets the limit when you skip many videos in a row.
 
 ### Compared with 0.1.0
 

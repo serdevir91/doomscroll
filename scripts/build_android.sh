@@ -1,6 +1,8 @@
 #!/bin/zsh
 # Build the Rust library for each ABI and one APK per ABI.
 #   scripts/build_android.sh [release|debug] [abi ...]   -> dist/doomscroll-<version>-<abi>.apk
+#   SHOP=play scripts/build_android.sh debug arm64-v8a   -> the Google Play build as an APK
+#   scripts/build_android.sh bundle                      -> dist/doomscroll-<version>-play.aab
 # A debug build opens its pages to devtools (chrome://inspect).
 set -euo pipefail
 ROOT=${0:A:h:h}
@@ -28,12 +30,19 @@ done
 cd android
 if [[ -d /opt/homebrew/opt/openjdk@17 ]]; then export JAVA_HOME=${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}; fi
 echo "sdk.dir=$SDK" > local.properties
-./gradlew -q assemble${(C)MODE} ${=GRADLE_ARGS:-}
 V=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')
 mkdir -p "$ROOT/dist"
+if [[ $MODE == bundle ]]; then
+  ./gradlew -q bundlePlayRelease -Pbundle ${=GRADLE_ARGS:-}
+  cp app/build/outputs/bundle/playRelease/app-play-release.aab "$ROOT/dist/doomscroll-$V-play.aab"
+  echo "built dist/doomscroll-$V-play.aab"
+  exit
+fi
+SHOP=${SHOP:-github}
+./gradlew -q assemble${(C)SHOP}${(C)MODE} ${=GRADLE_ARGS:-}
 for abi in $ABIS; do
-  suffix=; if [[ $MODE == debug ]]; then suffix=-debug; fi
+  suffix=; if [[ $SHOP == play ]]; then suffix=-play; fi; if [[ $MODE == debug ]]; then suffix+=-debug; fi
   out="$ROOT/dist/doomscroll-$V-$abi$suffix.apk"
-  cp app/build/outputs/apk/$MODE/app-$abi-$MODE.apk "$out"
+  cp app/build/outputs/apk/$SHOP/$MODE/app-$SHOP-$abi-$MODE.apk "$out"
   echo "built ${out#$ROOT/}"
 done
